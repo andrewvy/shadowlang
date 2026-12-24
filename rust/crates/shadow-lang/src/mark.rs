@@ -2,7 +2,7 @@
 //! its notes, and the names in it a reader can look up. The lexer finds them, so words between markup tags
 //! and expressions inside a text are told apart as the compiler tells them.
 
-use crate::lexer::{T, Tok, lex};
+use crate::lexer::{Lexed, T, Tok, lex_typed};
 use serde::Serialize;
 use shadow_core::error::Pos;
 use std::collections::HashSet;
@@ -155,7 +155,7 @@ fn notes(toks: &[Tok], src: &str) -> Vec<(Pos, Pos, Mark)> {
 /// it up. A source that does not lex comes back whole, with nothing marked.
 pub fn marked(src: &str, known: &dyn Fn(&str) -> Option<Mark>) -> Vec<Vec<Piece>> {
     let mut marks = vec![];
-    if let Ok(toks) = lex(src) {
+    if let Ok(Lexed { toks, .. }) = lex_typed(src) {
         marks = stretches(&toks, known);
         marks.extend(notes(&toks, src));
         marks.sort_by_key(|(from, ..)| (from.line, from.col));

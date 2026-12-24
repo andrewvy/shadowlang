@@ -224,6 +224,8 @@ fn ch(c: u16, b: u8) -> bool {
 
 struct Lexer {
     src: Vec<u16>,
+    /// This is what somebody typed at a prompt, which can begin with markup. A file can't.
+    typed: bool,
     i: usize,
     line: u32,
     col: u32,
@@ -251,6 +253,7 @@ impl Lexer {
     fn new(src: &str) -> Lexer {
         Lexer {
             src: src.encode_utf16().collect(),
+            typed: false,
             i: 0,
             line: 1,
             col: 1,
@@ -639,8 +642,7 @@ impl Lexer {
         if !self.is(self.i, b'<') || !self.at(self.i + 1).is_some_and(|c| is_alpha(c) || ch(c, b'>')) {
             return false;
         }
-        // No file begins with markup, but what is typed at a prompt can.
-        let Some(p) = self.toks.last() else { return true };
+        let Some(p) = self.toks.last() else { return self.typed };
         const AFTER: [&str; 10] = ["(", "[", "{", ",", "=", "=>", ";", ":", "==", "!="];
         (p.t == T::Sym && AFTER.contains(&p.v.as_str())) || (p.t == T::Ident && p.v == "else")
     }
@@ -866,7 +868,15 @@ pub struct Lexed {
 
 /// The tokens, and those of the comments that say something.
 pub fn lex_with_docs(src: &str) -> PResult<Lexed> {
-    let mut l = Lexer::new(src);
+    lexed(Lexer::new(src), src)
+}
+
+/// Lex what somebody typed at a prompt: a file, or statements of a block.
+pub fn lex_typed(src: &str) -> PResult<Lexed> {
+    lexed(Lexer { typed: true, ..Lexer::new(src) }, src)
+}
+
+fn lexed(mut l: Lexer, src: &str) -> PResult<Lexed> {
     let read = l.all();
     let here = l.here();
     crate::unseen::check(src, &l.toks, &l.comments, &l.hidden, read.is_err().then_some(here))?;

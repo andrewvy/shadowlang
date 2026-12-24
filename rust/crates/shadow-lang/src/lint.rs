@@ -13,6 +13,9 @@ use shadow_core::ast::{Case, Expr, ExprKind, NodeSpan, Pat, TermDef, Type};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError, Span};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod endless;
+pub use endless::lint_endless;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -1074,86 +1077,6 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
     let scope: Vec<String> = params.iter().map(|p| p.n.clone()).collect();
     l.walk(body, &scope);
     l.out
-}
-
-/// The first call in `e` of something `own` knows, with the parameters of the enclosing function
-/// as its arguments, in their order. `params` counts them and `inner` what is bound since. What is
-/// in a lambda or a handler's clause may never run, so it is left out.
-fn same_call<'e>(e: &'e Expr, params: u32, inner: u32, own: &dyn Fn(&Expr) -> bool) -> Option<&'e Expr> {
-    let at = |e: &'e Expr, more: u32| same_call(e, params, inner + more, own);
-    match &e.k {
-        ExprKind::Call { f, args, .. } => {
-            let given = |(j, a): (usize, &Expr)| matches!(a.k, ExprKind::Local { i } if i + 1 + j as u32 == inner + params);
-            if args.len() == params as usize && args.iter().enumerate().all(given) && own(f) {
-                return Some(e);
-            }
-            at(f, 0).or_else(|| args.iter().find_map(|a| at(a, 0)))
-        }
-        ExprKind::Let { value, body, .. } => at(value, 0).or_else(|| at(body, 1)),
-        ExprKind::If { c, t, e } => at(c, 0).or_else(|| at(t, 0)).or_else(|| at(e, 0)),
-        ExprKind::Match { scrut, cases, .. } => at(scrut, 0).or_else(|| cases.iter().find_map(|c| at(&c.body, binds(&c.pat).len() as u32))),
-        ExprKind::Record { fields, .. } => fields.iter().find_map(|(_, x)| at(x, 0)),
-        ExprKind::Ctor { args: xs, .. } | ExprKind::List { items: xs } => xs.iter().find_map(|x| at(x, 0)),
-        ExprKind::Field { e, .. } | ExprKind::Try { e } => at(e, 0),
-        ExprKind::Handle { body, .. } => at(body, 0),
-        _ => None,
-    }
-}
-
-/// Code without effects gives the same answer to the same arguments. A definition that calls itself
-/// with the ones it was given never gets to it. Takes the definition as the checker leaves it, where
-/// `==` or `Json.from` says whose impl it uses, and its place in its cycle once it is stored.
-pub fn lint_recursion(name: &str, d: &TermDef, member: Option<i64>, env: &LintEnv) -> Option<Finding> {
-    // Never to give an answer is what a function that returns `Never` says of itself.
-    let never = matches!(&d.sig, Type::Fn { ret, .. } if **ret == Type::Never);
-    if never || !env.performed.is_some_and(|p| p.is_empty()) {
-        return None;
-    }
-    let own = |e: &Expr| match &e.k {
-        ExprKind::BRef { name: n, .. } => n == name,
-        ExprKind::CRef { i, .. } => Some(*i) == member,
-        _ => false,
-    };
-    let ExprKind::Lam { params, body } = &d.body.k else { return None };
-    let span = |e: &Expr| e.span.as_ref().map(|s| s.span());
-    let Some(impl_) = &d.impl_ else {
-        let e = same_call(body, params.len() as u32, 0, &own)?;
-        let f = Finding::new(
-            "endless_recursion",
-            format!("{} calls itself with the arguments it was given", tick(name)),
-            span(e),
-            "the same call again, so it never ends",
-        );
-        return Some(f.help(Help::msg("change an argument on the way to a case that ends")).at_node(e, false));
-    };
-    let ExprKind::Record { fields, .. } = &body.k else { return None };
-    fields.iter().find_map(|(method, f)| {
-        let ExprKind::Lam { params, body } = &f.k else { return None };
-        // An operator or a function such as `Json.from` that takes what the method takes calls it.
-        let calls = |f: &Expr| match &f.k {
-            ExprKind::Method { trait_, m, d: Some(d) } => *trait_ == impl_.trait_ && m == method && own(d),
-            ExprKind::Builtin { d: Some(ds), .. } => ds.first().is_some_and(own),
-            _ => false,
-        };
-        let e = same_call(body, params.len() as u32, 0, &calls)?;
-        let ExprKind::Call { f, .. } = &e.k else { return None };
-        let by = match &f.k {
-            ExprKind::Builtin { name, .. } => tick(name),
-            _ => tick(&format!("{}.{method}", env.names.type_(&impl_.trait_).unwrap_or_else(|| impl_.trait_.clone()))),
-        };
-        let instead = match (impl_.trait_.as_str(), params.len()) {
-            ("Decode", _) => "read the parts it is made of from the JSON",
-            (_, 2) => "compare what is inside, such as a field",
-            _ => "go by what is inside, such as a field",
-        };
-        let f = Finding::new(
-            "endless_recursion",
-            format!("the {} of {} calls itself with the arguments it was given", tick(method), tick(name)),
-            span(e),
-            format!("{by} calls this {} again, so it never ends", tick(method)),
-        );
-        Some(f.help(Help::msg(instead)).at_node(e, false))
-    })
 }
 
 /// Lint levels applied to findings: warnings, and denied findings that reject the patch.

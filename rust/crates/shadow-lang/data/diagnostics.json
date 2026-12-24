@@ -4,7 +4,7 @@
    "S0100",
    {
     "title": "syntax error",
-    "text": "The text does not parse. The label points at the first token that does not fit; the expected token is named in the message.\n\nShadowlang syntax is close to TypeScript and Rust:\n\n    fn area(w: Int, h: Int): Int { w * h }\n    type Shape = Circle(Int) | Rect(Int, Int)\n    test areaWorks { area(2, 3) == 6 }",
+    "text": "The text does not parse. The label points at the first token that does not fit; the expected token is named in the message.\n\nDefinitions look like this:\n\n    fn area(w: Int, h: Int): Int { w * h }\n    type Shape = Circle(Int) | Rect(Int, Int)\n    test areaWorks { area(2, 3) == 6 }",
     "next": "fix the text at the span and resend the whole definition"
    }
   ],
@@ -20,7 +20,7 @@
    "S0102",
    {
     "title": "a form from another language",
-    "text": "The parser recognized a habit from TypeScript, Python or Rust. Shadowlang has no `return` (a block's last expression is its value), no `null` (use `Option<T>`), no loops (use `List.map`, `List.fold` or recursion), and no mutation. Imports are `use` lines at the top of a file: `use ui.{page}`, `use std.List`.\n\nInstead of:\n\n    function total(xs) { let sum = 0; for (x of xs) sum += x; return sum; }\n\nwrite:\n\n    fn total(xs: List<Int>): Int { List.fold(xs, 0, fn(acc: Int, x: Int) => acc + x) }",
+    "text": "The parser recognized a form that other languages have and Shadowlang doesn't. There is no `return` (a block's last expression is its value), no `null` (use `Option<T>`), no loops (use `List.map`, `List.fold` or recursion), and no mutation. Imports are `use` lines at the top of a file: `use ui.{page}`, `use std.List`.\n\nInstead of:\n\n    function total(xs) { let sum = 0; for (x of xs) sum += x; return sum; }\n\nwrite:\n\n    fn total(xs: List<Int>): Int { List.fold(xs, 0, fn(acc: Int, x: Int) => acc + x) }",
     "next": "apply the help edit if there is one, otherwise rewrite the form as the help says"
    }
   ],
@@ -951,7 +951,7 @@
    {
     "group": "correctness",
     "summary": "a definition calls itself with the arguments it was given",
-    "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }"
+    "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }\n\nThe way back may lead through other definitions, also through older ones: code goes by an impl as soon as there is one. So `label` never ends here, and neither does the impl:\n\n    fn label(u: User): Text { \"user \" ++ Show.show(u) }\n    impl Show<User> { fn show(u: User): Text { label(u) } }                 // u.name, here or in `label`"
    }
   ],
   [

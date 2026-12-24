@@ -2,7 +2,7 @@
 //! on such a machine is `shadow hub join` (joining.rs): `add` has it run there over SSH, or gives
 //! the line to run.
 
-use crate::flags::quoted;
+use crate::flags::{no_verb, quoted};
 use crate::hubaccount::{client, enc, green, hub_api, hub_session, project_of, red, server_name};
 use crate::hublink::list;
 use crate::secretcli::{env_key_path, key_here};
@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "shadow hub server add [<user@host>] [--env prod] | server ls | server update <user@host> | server rm <name>, for this folder's project or --project <org>/<project>";
 /// Where a server gets `shadow` from. It also joins it, and starts its services again after an update.
 const INSTALLER: &str = "https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh";
 /// The options that go on to `shadow hub join`, besides `--config` and the switches.
@@ -32,13 +31,13 @@ const LINE_WORKS: Duration = Duration::from_secs(15 * 60);
 const STARTING: Duration = Duration::from_secs(60);
 
 pub async fn server_command(a: &Args) -> R<u8> {
-    let at = |i: usize| a.pos.get(i).map(String::as_str);
-    match (at(2), at(3), at(4)) {
-        (Some("add"), host, None) => add(a, host).await,
-        (Some("ls") | None, None, None) => ls(a).await,
-        (Some("update"), Some(host), None) => Ssh::to(host, a.flag("ssh-key"))?.run(&installer("update", None)),
-        (Some("rm"), Some(name), None) => rm(a, name).await,
-        _ => Err(err("usage", USAGE)),
+    let what = a.pos.get(3).map(String::as_str);
+    match (a.pos.get(2).map_or("ls", String::as_str), what) {
+        ("add", host) => add(a, host).await,
+        ("ls", _) => ls(a).await,
+        ("update", Some(host)) => Ssh::to(host, a.flag("ssh-key"))?.run(&installer("update", None)),
+        ("rm", Some(name)) => rm(a, name).await,
+        (other, _) => Err(no_verb("hub server", other)),
     }
 }
 
@@ -69,7 +68,7 @@ impl Token {
 impl Project {
     fn of(a: &Args) -> R<Project> {
         let s = hub_session()?;
-        let slug = project_of(&s, a.flag("project"), USAGE)?;
+        let slug = project_of(&s, a.flag("project"))?;
         Ok(Project { hub: s.url, slug })
     }
 

@@ -3,7 +3,7 @@
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
 use crate::foreign::{self, Read, What};
-use crate::lexer::{DocLine, Lexed, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early_word, lex_with_docs, perr, too_deep};
+use crate::lexer::{DocLine, Lexed, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, early_word, lex_typed, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 
@@ -156,7 +156,12 @@ impl Parser {
     /// Of source that has this many lines above it.
     fn below(lines: u32, src: &str) -> PResult<Parser> {
         let down = |p: Pos| Pos::new(p.line + lines, p.col);
-        let Lexed { mut toks, docs: mut doc_lines, mut divisors } = lex_with_docs(src).map_err(|e| e.moved(down))?;
+        Parser::of(lines, lex_with_docs(src).map_err(|e| e.moved(down))?)
+    }
+
+    fn of(lines: u32, lexed: Lexed) -> PResult<Parser> {
+        let down = |p: Pos| Pos::new(p.line + lines, p.col);
+        let Lexed { mut toks, docs: mut doc_lines, mut divisors } = lexed;
         for t in &mut toks {
             (t.pos, t.end) = (down(t.pos), down(t.end));
         }
@@ -2586,7 +2591,7 @@ pub enum Typed {
 /// Parse what somebody typed at a prompt. Neither names nor words of other languages that begin
 /// a definition can be followed by what follows those.
 pub fn parse_typed(src: &str) -> PResult<Typed> {
-    let mut p = Parser::new(src)?;
+    let mut p = Parser::of(0, lex_typed(src)?)?;
     if p.starts_definition() {
         return parse_file(src).map(Typed::File);
     }
@@ -2597,7 +2602,7 @@ pub fn parse_typed(src: &str) -> PResult<Typed> {
 /// something, or before what it needs.
 pub fn goes_on(src: &str, e: &ShadowError) -> bool {
     let open = |what: &str| e.text.starts_with(what);
-    match lex_with_docs(src) {
+    match lex_typed(src) {
         // A text ends with its line, unless it is a raw one.
         Err(_) => open("unterminated raw text") || e.text.ends_with("is never closed") || e.text.ends_with("is never finished"),
         Ok(lexed) => open("unclosed delimiter") || e.code == "parse" && e.pos.is_some() && e.pos == lexed.toks.last().map(|t| t.pos),

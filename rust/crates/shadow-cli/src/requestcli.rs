@@ -9,25 +9,23 @@ mod which;
 pub(crate) use list::{of_these, waiting};
 pub(crate) use which::{newest, to_approve, which};
 
+use crate::flags::no_verb;
 use crate::format::brought;
 use crate::term::look;
 use crate::workspace::{R, Workspace, err, err_help};
 use crate::{Args, approve, approve_command, branchcli, hubaccount, out, switch, to_v};
 use serde_json::{Value, json};
 use shadow_codebase::DocMap;
+use shadow_core::error::Help;
 use shadow_deploy::brings::titles;
 use shadow_deploy::comments::{self, About, Comment, is_id};
 use shadow_deploy::compare::docs_between;
 use shadow_deploy::lineage::Said;
 use shadow_deploy::requests::{self, Request, title_of};
-use shadow_lang::diagnostics::close_matches;
 use shadow_tools::requestview::{self, Reader};
 use std::collections::HashSet;
 
-/// What one can do with a request.
-const VERBS: &[&str] = &["open", "ls", "show", "comment", "ask", "looks-good", "approve", "revise", "merge", "reject", "close", "reopen"];
-
-/// What other tools call some of these.
+/// What other tools call some of its subcommands.
 const OTHER_VERBS: &[(&str, &str)] = &[
     ("create", "open"),
     ("new", "open"),
@@ -55,12 +53,11 @@ pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         "comment" | "ask" | "looks-good" | "reject" | "close" | "reopen" => say(ws, a, verb, words, json).await,
         id if is_id(id) => show(ws, a, &a.pos[1..], json).await,
         other => {
-            let other = shadow_core::text::line(other);
-            let meant = OTHER_VERBS.iter().find(|(o, _)| *o == other).map(|(_, verb)| verb.to_string());
-            let close = || close_matches(&other, &VERBS.iter().map(|v| v.to_string()).collect::<Vec<_>>()).into_iter().next();
-            let help = meant.or_else(close).map(|verb| format!("there is `shadow request {verb}`"));
-            let help = help.unwrap_or_else(|| "`shadow help request` says what there is".into());
-            Err(err_help("usage", format!("there is no `shadow request {other}`"), "S0802", &[&help]))
+            let mut e = no_verb("request", other);
+            if let Some((_, verb)) = OTHER_VERBS.iter().find(|(o, _)| *o == other) {
+                e.help = vec![Help::msg(format!("there is `shadow request {verb}`"))];
+            }
+            Err(e)
         }
     }
 }

@@ -216,7 +216,7 @@ router       #69848d3167  fn() -> Router
 std          #1b4a5a53ee  library shadowlang/std 0.7.0
 ```
 
-The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. The unit is always a definition, never a line of text.
 
 Your `app.shd` is now just a copy to work with. You could delete it. To see the code again, ask the codebase:
 
@@ -591,7 +591,7 @@ Because the codebase knows exactly what each doc describes, a lot comes for free
 
 ## 6. Effects: talking to the outside world
 
-So far every function has been *pure*: same input, same output, no side effects. Anything that touches the outside world is an **effect**, and it must appear in the function's signature after a `/`. If you have used Java's checked exceptions, or `async` in JavaScript, the idea is similar: the type says what the function may do, and callers inherit it. This is [`05-effects.shd`](../examples/tutorial/05-effects.shd), the start of a notes app:
+So far every function has been *pure*: same input, same output, no side effects. Anything that touches the outside world is an **effect**, and it must appear in the function's signature after a `/`. The type says what the function may do, and callers inherit it. This is [`05-effects.shd`](../examples/tutorial/05-effects.shd), the start of a notes app:
 
 ```shadow
 fn notes.add(id: Text, body: Text): Text / {Db, Log} {
@@ -753,7 +753,7 @@ shadow save --intent "calmer labels"
     used by showTask, report
 ```
 
-`--intent` gives the change words of its own, for the history. Without it, `shadow` writes some.
+`--intent`, or `-m` for short, gives the change words of its own, for the history. Without it, `shadow` writes some.
 
 `~` is your change. `report` uses `showTask`, which uses `priorityLabel`, so both of them use the new one from now on, which gives them new hashes too. You didn't touch them, and you didn't have to. That holds for a file with all of them too: only what reads differently is your change. Section 14 says what happens when somebody else changes `main` in the meantime.
 
@@ -978,7 +978,7 @@ When a patch fails, *nothing* in it is applied, and every failing definition is 
 
 ### Warnings, and `shadow fix`
 
-Some code checks but is probably not what you meant. Shadowlang flags it with a *lint*, the way Clippy does for Rust. Save this as `tidy.shd`:
+Some code checks but is probably not what you meant. Shadowlang flags it with a *lint*. Save this as `tidy.shd`:
 
 ```shadow
 fn countOf(n: Int, unit: Text): Text {
@@ -1322,7 +1322,7 @@ test createdNotesAre201ThenConflict {
 
 ### Reading JSON bodies: extractors and HttpError
 
-An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs, as in axum.
+An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs.
 
 This lesson is [`14-json-api.shd`](../examples/tutorial/14-json-api.shd). Its routes are in a router, so there are none to set:
 
@@ -1404,7 +1404,7 @@ The extractors are run left to right, and the first one that fails is the answer
 - A field with a default may be left out: `type Search = { q: Text, #[default(1)] page: Int }` has `page: 1` for `?q=milk`. That holds for JSON, a query and a form. A `null` is still what it always is. A query or a form can also send a field empty: a number is its default then, and a text is `""`. A `Bool` that they leave out is `false` whatever its default says, because browsers don't send a box that isn't checked. The default is plain data, and it also says what the field is in rows that were stored before it ([Changing the row type](#changing-the-row-type)).
 - A field a request may leave out unchanged, as in the body of a `PATCH`, is a `Patch<Text>`: `Keep` when the field is missing, `Set("new")` when it has a value, and a `400` when it is `null`. A field that may be set to `null` is a `Patch<Option<Text>>`, and `null` is `Set(None)`. `std.Patch.or(body.value.title, note.title)` is the new value, or the old one for `Keep`.
 - std's types say it for themselves: a `std.Date` is `"2026-11-30"`, a `std.Instant` `"2026-12-20T09:00:00.000Z"`, a `std.Duration` its milliseconds, a `std.Dec` its exact digits as text (`"9.99"`), a `std.Set` a list, and a `std.Map` an object when its keys are written as text or as whole numbers (`{"oslo": 3}`), otherwise a list of `{"first": key, "second": value}`.
-- Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. `?` works as in Rust: on an `Err` it returns that error from the function at once, and otherwise it unwraps the `Ok` value.
+- Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. On an `Err`, `?` returns that error from the function at once, and otherwise it unwraps the `Ok` value.
 - `HttpError` is a record, `{ status: Int, code: Text, message: Text }`. Make one with `HttpError.new(status, message)` (the code is the status's word, as for `Response.error`), `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, or as a record literal for a code of your own. `Response.fromError(e)` turns one into a `Response` by hand. Its status must be 400 to 599.
 - To stop a handler in one line, `let note = std.Option.okOr(Table.get(notes, id), HttpError.notFound("no such note"))?;` takes what must exist, and `std.Result.ensure(note.owner == caller.id, HttpError.forbidden("not yours"))?;` checks what must hold.
 
@@ -1425,7 +1425,7 @@ fn auth.token(form: FormBody<TokenForm>): Result<Text, OAuthError> { ... }   // 
 
 ### One router for the whole app: guards, layers and a fallback
 
-Once an app has more than a few routes, two things repeat: the `--route` lines, and the first lines of every handler (who is calling, logging). A **router** is the routes as a value, built by one function. A **guard** runs before the handlers under it and hands them a value, and a **layer** wraps them, like middleware in Express or axum.
+Once an app has more than a few routes, two things repeat: the `--route` lines, and the first lines of every handler (who is calling, logging). A **router** is the routes as a value, built by one function. A **guard** runs before the handlers under it and hands them a value, and a **layer** wraps them, to do something before and after each one.
 
 [`15-routers.shd`](../examples/tutorial/15-routers.shd) is a notes API with both:
 
@@ -2028,7 +2028,7 @@ fn book.entry(e: GuestEntry): Html {
 - Attributes are quoted text (`class="muted"`) or a `{value}` (`href={url}`). An attribute's value may be `Text`, `Int`, `Bool` or an `Option` of them. `false` and `None` leave the attribute out, so `checked={done}` does what you mean. An attribute on its own, like `required`, is `true`.
 - Every element closes with its own name, or with `/>` when it has no children. `<br>`, `<input>`, `<img>` and the other void elements need neither.
 - `<>...</>` groups elements without a wrapper. `&amp;`, `&lt;`, `&middot;` and friends work in text.
-- Like JSX, line breaks and the indentation around them are dropped, and text on one line is kept as written.
+- Line breaks and the indentation around them are dropped, and text on one line is kept as written.
 - Components are plain functions that return `Html`, called inside braces: `{layout("Home", body)}`. Element names are always lower case, so `<Layout>` is an error that says so.
 
 `Html.page(title, body)` wraps a body in a whole page, with the doctype, the character set, the viewport, the title, a small stylesheet so the page looks decent before you style it (classes `row`, `card`, `muted`, `badge`), and the live script (below). `Html.render(html)` gives the HTML as text, for tests.
@@ -2142,7 +2142,7 @@ fn pipe.socket(name: Text): Response {
 
 ### Live views: pages that keep state
 
-For a page that reacts to every click and keystroke, write a live view. It is The Elm Architecture, run by the server: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. If you know React with `useReducer`, it is the same shape, except that the state and the reducer live on the server and you write no JavaScript. Phoenix LiveView works the same way. [`12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
+For a page that reacts to every click and keystroke, write a live view. It runs on the server and has four parts: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. The browser only shows what changed, and you write no JavaScript. [`12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
 
 ```sh
 mkdir ../shop && cd ../shop
@@ -3079,7 +3079,7 @@ fn logged(): Mailer<{Log}> { Mailer { from: "us", deliver: fn(to: Text, text: Te
 
 ### Traits
 
-A **trait** names something a type can do, like an interface, a Rust trait or a Haskell type class. `Eq`, `Order`, `Hash` and `Show` are built in, and work on your own records and variants without any code, as long as they contain no functions. Write an **impl** to give a type your own version, or to give it a trait of your own:
+A **trait** names something a type can do, like an interface. `Eq`, `Order`, `Hash` and `Show` are built in, and work on your own records and variants without any code, as long as they contain no functions. Write an **impl** to give a type your own version, or to give it a trait of your own:
 
 ```shadow
 trait Describe<a> {
@@ -3103,7 +3103,9 @@ The built-in traits of a record use the impls of the types inside: with an `impl
 
 A generic function may only do with an `a` what its bounds say. One that writes it as JSON needs `<a: Encode>`, one that compares it with `==` needs `<a: Eq>`, and one that sorts it or compares it with `<` needs `<a: Order>`.
 
-Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`, and goes along when you rename the trait or the type. When the checker picks an impl, it writes that impl's hash into the caller, so an impl you add later doesn't change how existing code shows a value. `Eq`, `Order`, `Hash`, `Encode` and `Decode` are different, because all code has to agree on them: a `std.Map` is kept in the order of its keys, and can't be read in another. So are `Respond`, `Form` and `Extract`, because a router has to answer in your tests as it does when it is served. When you write one of those for a type, the code that used the built-in one moves to yours, for the type or for one that holds it. For the same reason `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`). When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do, and `promote` refuses a route that would have to do without it: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
+Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`, and goes along when you rename the trait or the type. When the checker picks an impl, it writes that impl's hash into the caller. An impl you write later counts for existing code too: what used the built-in one moves to yours, for the type or for one that holds it, as the callers of a function move when you change it. All code has to agree on how a type is compared: a `std.Map` is kept in the order of its keys, and can't be read in another. So `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`).
+
+When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do, and `promote` refuses a route that would have to do without it: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
 
 ```shadow
 impl byName: Order<Planet> {
@@ -3127,7 +3129,7 @@ impl Eq<Email> {
 
 `std.Dec.of(350, 2) == std.Dec.of(35, 1)` is true for the same reason, since 3.50 and 3.5 are the same price, and `<` works on prices, dates, times and durations. A type without an impl of its own is compared by its structure: numbers by size, texts by their code points (so `"Z" < "a"`), lists item by item, variants in the order they are declared (`None` before any `Some`), and records field by field, in the alphabetical order of the field names. When that is not the order you want, write an `impl Order`.
 
-A function can't be compared, nor can a record that holds one, nor a `Secret` (`S0321`; `Secret.equals` compares a secret with a text). `x == None` and `xs == []` ask only whether there is anything, so they work whatever the type inside. Pages, requests and responses can be compared: a function inside one, such as that of an `on:input`, is the same as another when it is the same code with the same values in it. An `eq` compares what is inside its two values, as the one above does. `x == y` in there would ask the same `eq` again and never end, so an edit that says so is refused (`endless_recursion`).
+A function can't be compared, nor can a record that holds one, nor a `Secret` (`S0321`; `Secret.equals` compares a secret with a text). `x == None` and `xs == []` ask only whether there is anything, so they work whatever the type inside. Pages, requests and responses can be compared: a function inside one, such as that of an `on:input`, is the same as another when it is the same code with the same values in it. An `eq` compares what is inside its two values, as the one above does. `x == y` in there would ask the same `eq` again and never end, so an edit that says so is refused (`endless_recursion`), also where it does so through another function.
 
 An `opaque type Token = { .. } for issue, spend` can be built, read and matched only by the definitions listed after `for`. `Secret<a>` is opaque to everyone. It has no `Show`, so a secret can't end up in text by accident. Read one with `declassify(s, "reason")`, which performs the irreversible `Declassify` effect.
 
@@ -3605,7 +3607,7 @@ Times work the same way: `std.Time.fromMs(Clock.now())` is the instant now (std 
 
 A library's variants can be used by their bare names (`HalfEven`, `Monday`). If your own code has a constructor with the same name, yours wins, so a new std never breaks it; write the library's in full (`std.Dec.Rounding.Down`) to pick that one.
 
-Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, most of `std.List` and `std.Text`, and finding, adding and removing in `std.Map` and `std.Set`), also run as native Rust code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
+Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, most of `std.List` and `std.Text`, and finding, adding and removing in `std.Map` and `std.Set`), also run as native code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
 
 Library names are read-only. Defining `std.List.take` yourself is refused:
 
@@ -3962,7 +3964,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (a page to start from in `app.shd`, `AGENTS.md`, branch `main` with `std` pinned, and a `dev` environment; `--no-app`, `--no-agents` and `--no-dev` leave one out); `shadow clone <org>/<project> [folder]` for one that is on a Hub |
 | Try it as you write | `shadow dev [file.shd ..]` serves the app from your files and follows them, without saving (`--empty`, `--grant effect`, `--port N`, `--host 0.0.0.0`) |
-| Add or change code | `shadow save [--intent "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
+| Add or change code | `shadow save [-m "why"] [--promote]` for all your files as one change, `shadow save a.shd b.shd` for some (or `shadow edit`, the same command); without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | What others changed | stays when you save; `shadow pull` brings it into your files, with what is new on the branch (`--all`: with everything that no file has), `shadow pull file.shd` only into one; `shadow save file.shd --replace` when the file has both changes; in a folder without code, `shadow pull` writes all of the project's |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |

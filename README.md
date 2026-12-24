@@ -9,7 +9,7 @@ A prototype agent-native language where the codebase is a live, content-addresse
 
 Code lives in a store of definitions kept by hash, not in files. Every function's type says what it does to the outside world, and environments grant those effects. Shipping a version means moving a signed pointer, and every deploy shows exactly what the new code can do that the old code couldn't. An environment can ask for approvals, and then such a change waits for a person, who gives theirs with a passkey or security key. Agents and people work on the same codebase under those rules.
 
-Shadowlang borrows code-by-hash from Unison and builds on decades of work on effect systems. What it adds is one system that owns the code, the permissions, the data and the deploy, so those pieces can check each other.
+One system owns the code, the permissions, the data and the deploy, so those pieces can check each other.
 
 ## A taste
 
@@ -107,10 +107,10 @@ Where `prod` asks for approvals, that waits for a person, who approves the versi
 
 ## What else it's like
 
-- **Errors read like rustc's,** with the exact span, a `help:` line and the fix as code. They know common habits from TypeScript, Python and Rust (`return`, `elif`, `null`, `'quotes'`) and tell you what to write instead. `shadow fix` applies the safe fixes.
+- **Errors show the way out,** with the exact span, a `help:` line and the fix as code. They know common habits from other languages (`return`, `elif`, `null`, `'quotes'`) and tell you what to write instead. `shadow fix` applies the safe fixes.
 - **Typed holes.** Write `?describe` where you haven't decided yet. It typechecks as whatever it needs to be, and promote refuses to ship it.
 - **Data that outlives a deploy.** `table todos: Table<Text, Todo>` keeps typed rows. Changing the row type means declaring a migration, and rollback keeps working: a field the older version has no room for comes back when you go forward again.
-- **Web pages without a JavaScript build.** Markup is a typed `Html` value that is always escaped. Live views run The Elm Architecture on the server: `init`, `update`, `view`, and typed messages from `on:click={Add}`. `Island.of` runs a part of a page in the browser, written the same way.
+- **Web pages without a JavaScript build.** Markup is a typed `Html` value that is always escaped. Live views keep a page's state on the server: `init`, `update`, `view`, and typed messages from `on:click={Add}`. `Island.of` runs a part of a page in the browser, written the same way.
 - **Find code by what it does,** not by file: `shadow find ': Text -> Option<Note>'` (by type), `'!Net'` (what can change things elsewhere), `'GET /notes/42'` (what a route reaches).
 - **Branches are sets of changes.** `shadow pick` takes one change to another branch and `shadow back-out` takes one back. There are never text-merge conflicts.
 - **Libraries are pinned by hash** and re-checked on install. A library may only perform the effects its pin allows.

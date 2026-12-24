@@ -8,7 +8,6 @@ mod confirm;
 pub mod data;
 pub mod diff;
 pub mod env;
-pub mod fly;
 pub mod gc;
 mod handlers;
 pub mod hub;

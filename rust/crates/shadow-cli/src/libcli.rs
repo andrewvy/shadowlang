@@ -1,9 +1,10 @@
 //! `shadow lib`: publish, add, upgrade and remove libraries.
 //! Every subcommand takes --json.
 
+use crate::flags::no_verb;
 use crate::format::format_edit;
 use crate::term::{look, stderr_color};
-use crate::workspace::{R, Workspace, err_help};
+use crate::workspace::{R, Workspace, err, err_help};
 use crate::{Args, out, to_v};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
@@ -52,21 +53,14 @@ pub const LIB_HELP: &str = r#"Libraries (shadow lib)
   shadow lib propose <owner/name> <version> [--notes <changes.md>]
                                             make the same release for a person to sign: they read what
                                             it changes on the Hub and approve it with their passkey
-  shadow lib proposed [--withdraw <owner/name> <version>]
-                                            releases waiting for an approval
+  shadow lib proposed [<owner/name>]        releases waiting for an approval; to take one back:
+                 --withdraw <owner/name> <version>
   shadow lib handover <owner/name> [--key <its key>]
                                             the key that signed its releases gives the library to your
                                             passkeys; needed once, where that key is
   shadow lib search [text]                  names and summaries in the registry
   registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json
             (shadowlang/* libraries need none: they come from the public one)"#;
-
-fn usage(msg: &str) -> Box<ShadowError> {
-    let mut e = ShadowError::simple("usage", msg);
-    e.id = Some("S0801".into());
-    e.notes.push(LIB_HELP.into());
-    Box::new(e)
-}
 
 fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
     if publisher == "toolchain" {
@@ -131,14 +125,14 @@ fn registry_at(here: &Arc<Here>, w: String) -> R<Registry> {
     let root = &here.root;
     let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
         let vars: HashMap<String, String> = std::env::vars().collect();
-        shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| crate::workspace::err("store", e.to_string()))?))
+        shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, publish and read private registries as you.
         let token = registry_token(here, &w);
-        shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| crate::workspace::err("store", e.to_string()))?))
+        shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
-        shadow_store::packed::packed(Arc::new(DirStore::open(dir).map_err(|e| crate::workspace::err("store", e.to_string()))?))
+        shadow_store::packed::packed(Arc::new(DirStore::open(dir).map_err(|e| err("store", e.to_string()))?))
     };
     // A registry across a network keeps a local copy of the immutable objects it served
     // (shadow_store::cache), as a workspace's own store does: installing a release reads each
@@ -214,10 +208,12 @@ struct HubRegistry {
 
 fn on_hub(ws: &Workspace, reg: &Registry) -> R<HubRegistry> {
     let Some((address, name)) = shadow_libs::hub_registry(&reg.r#where) else {
-        return Err(usage(&format!(
-            "people approve releases on a Shadow Hub, and the registry at {} isn't one's: pass --registry https://<hub>/r/public",
-            reg.r#where
-        )));
+        return Err(err_help(
+            "usage",
+            format!("people approve releases on a Shadow Hub, and the registry at {} isn't one's", reg.r#where),
+            "S0801",
+            &["`--registry https://<hub>/r/public` names a Hub's"],
+        ));
     };
     let url = reg.r#where.trim_end_matches('/').to_string();
     Ok(HubRegistry { address, name, token: registry_token(&Here::of(ws, true), &url), url })
@@ -237,7 +233,7 @@ impl HubRegistry {
     }
     async fn call(&self, method: &str, what: &str, body: Option<Value>) -> R<Value> {
         let Some(token) = &self.token else {
-            return Err(crate::workspace::err("auth", "sign in first (`shadow hub login`), or work in a folder that uses a project of the library's org"));
+            return Err(err("auth", "sign in first (`shadow hub login`), or work in a folder that uses a project of the library's org"));
         };
         crate::hubaccount::call_api(&self.url, token, method, &format!("/v1/releases/{what}"), body).await
     }
@@ -323,10 +319,7 @@ async fn ready_to_release(ws: &mut Workspace, a: &Args, branch: &str, name: &str
 async fn move_libraries(ws: &mut Workspace, a: &Args, json: bool, branch: &str, only: Option<&Registry>) -> R<u8> {
     let sub = a.pos[1].as_str();
     let allow = allow_of(a);
-    let named = to_move(a.pos.get(2..).unwrap_or_default(), a.flag("version"), allow.is_some()).map_err(|e| usage(&e))?;
-    if named.is_empty() {
-        return Err(usage(&format!("`shadow lib {sub}` needs the alias of a pinned library")));
-    }
+    let named = to_move(a.pos.get(2..).unwrap_or_default(), a.flag("version"), allow.is_some()).map_err(|e| err("usage", e))?;
     let pins = pins_of(ws, branch).await?;
     let mut homes = Homes::new();
     for (alias, pin) in named.iter().filter_map(|(alias, _)| Some((*alias, pins.get(*alias)?))) {
@@ -390,23 +383,24 @@ async fn move_libraries(ws: &mut Workspace, a: &Args, json: bool, branch: &str, 
 
 pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
     let registry = open_registry(ws, a.flag("registry"))?;
-    let sub = a.pos.get(1).map(String::as_str);
-    let arg = a.pos.get(2).map(String::as_str);
+    // Each command has the words that it needs (flags::check).
+    let word = |i: usize| a.pos.get(i).map(String::as_str).unwrap_or_default();
+    let (sub, arg) = (word(1), word(2));
     // What others get is main, as on any environment but `dev`, unless somebody names a branch.
-    let branch = if matches!(sub, Some("publish" | "propose")) && !a.has("on") { "main" } else { branch };
-    let (arg, version) = match (sub, arg) {
-        (Some("add" | "show"), Some(name)) => at_version(name, a.flag("version")).map(|(n, v)| (Some(n), v)).map_err(|e| usage(&e))?,
+    let branch = if matches!(sub, "publish" | "propose") && !a.has("on") { "main" } else { branch };
+    let (arg, version) = match sub {
+        "add" | "show" => at_version(arg, a.flag("version")).map_err(|e| err("usage", e))?,
         _ => (arg, a.flag("version")),
     };
     // Without --registry: a Hub library is looked up in its owner's registry first, one of the
     // project's own comes from the public registry if none is set, and an upgrade goes back to the
     // registry its pin came from.
     let mut by_default = None;
-    let registry = match (sub, arg, a.flag("registry")) {
-        (Some("add" | "show"), Some(name), None) if name.contains('/') => match registry {
-            Some(r) => Some(r.home_of(name).await),
+    let registry = match (sub, a.flag("registry")) {
+        ("add" | "show", None) if arg.contains('/') => match registry {
+            Some(r) => Some(r.home_of(arg).await),
             None => {
-                by_default = default_registry(name);
+                by_default = default_registry(arg);
                 by_default.map(|home| known_registry(ws, home)).transpose()?
             }
         },
@@ -416,7 +410,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     let (identity, look) = (ws.identity.clone(), look(ws));
     let cb = &mut ws.envs.cb;
     match sub {
-        None | Some("ls") => {
+        "" | "ls" => {
             let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
             cb.load_ns(&ns).await?;
             let rows: Vec<Value> = libs_of(&ns, cb)
@@ -449,8 +443,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             out(json, &text, Value::Array(rows));
             Ok(0)
         }
-        Some("add") => {
-            let Some(arg) = arg else { return Err(usage("`shadow lib add` needs a library name, such as acme/text or std")) };
+        "add" => {
             let is_std = arg == STD_ALIAS || arg == STD_NAME;
             let reg = if is_std { None } else { Some(require_registry(registry.as_ref(), &format!("install {arg} from"))?) };
             let r = add_library(
@@ -513,8 +506,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             }
             Ok(0)
         }
-        Some("show") => {
-            let Some(arg) = arg else { return Err(usage("`shadow lib show` needs an alias or a library name")) };
+        "show" => {
             let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
             cb.load_ns(&ns).await?;
             let pins = libs_of(&ns, cb);
@@ -619,18 +611,16 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             );
             Ok(0)
         }
-        Some("diff" | "upgrade") => {
+        "diff" | "upgrade" => {
             let only = registry.filter(|_| flag("registry").is_some());
             move_libraries(ws, a, json, branch, only.as_ref()).await
         }
-        Some("remove") => {
-            let Some(arg) = arg else { return Err(usage("`shadow lib remove` needs the alias of a pinned library")) };
+        "remove" => {
             let r = remove_library(cb, branch, &identity, arg).await?;
             out(json, &format!("removed {arg}\n{}", format_edit(cb, &look, branch, arg, &r).await?), to_v(&r));
             Ok(0)
         }
-        Some("test") => {
-            let Some(arg) = arg else { return Err(usage("`shadow lib test` needs the alias of a pinned library")) };
+        "test" => {
             let (its, tests) = library_tests(cb, branch, arg).await?;
             let only: NsMap = tests.into_iter().collect();
             let mut results = ws.envs.run_tests(&only).await?;
@@ -639,7 +629,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             out(json, &tested.library(&look, arg), to_v(&tested.tests));
             Ok(if tested.passes() { 0 } else { 1 })
         }
-        Some("verify") => {
+        "verify" => {
             let rows = verify_pins(cb, branch).await?;
             let text = if rows.is_empty() {
                 "no libraries pinned".to_string()
@@ -656,10 +646,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             out(json, &text, to_v(&rows));
             Ok(if rows.iter().all(|r| r.ok) { 0 } else { 1 })
         }
-        Some("publish") => {
-            let (Some(name), Some(version)) = (arg, a.pos.get(3).map(String::as_str)) else {
-                return Err(usage("`shadow lib publish` needs a name and a version: shadow lib publish acme/text 1.0.0"));
-            };
+        "publish" => {
+            let (name, version) = (arg, word(3));
             let reg = require_registry(registry.as_ref(), "publish to")?;
             let signer: Box<dyn Sign> = match flag("key") {
                 Some(k) => Box::new(SshKeygenSigner::new(&identity, k)?),
@@ -702,10 +690,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             });
             Ok(0)
         }
-        Some("propose") => {
-            let (Some(name), Some(version)) = (arg, a.pos.get(3).map(String::as_str)) else {
-                return Err(usage("`shadow lib propose` needs a name and a version: shadow lib propose acme/text 1.0.0"));
-            };
+        "propose" => {
+            let (name, version) = (arg, word(3));
             let reg = require_registry(registry.as_ref(), "propose to")?;
             let hub = on_hub(ws, reg)?;
             let notes = ready_to_release(ws, a, branch, name, version).await?;
@@ -733,20 +719,21 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             );
             Ok(0)
         }
-        Some("proposed") => {
+        "proposed" => {
             let reg = require_registry(registry.as_ref(), "look in")?;
             let hub = on_hub(ws, reg)?;
             if a.has("withdraw") {
                 let named: Vec<&str> = a.flag("withdraw").filter(|v| *v != "true").into_iter().chain(a.pos.iter().skip(2).map(String::as_str)).collect();
                 let [name, version] = named[..] else {
-                    return Err(usage("which release? shadow lib proposed --withdraw acme/text 1.0.0"));
+                    return Err(err_help("usage", "say which release to withdraw", "S0801", &["`shadow lib proposed --withdraw acme/text 1.0.0`"]));
                 };
                 hub.post("withdraw", &json!({ "name": name, "version": version })).await?;
                 out(json, &format!("withdrew {name} {version}"), json!({ "withdrawn": { "name": name, "version": version } }));
                 return Ok(0);
             }
-            let r = hub.get("pending").await?;
-            let all = r["pending"].as_array().cloned().unwrap_or_default();
+            let mut r = hub.get("pending").await?;
+            let asked = |x: &Value| [("name", 2), ("version", 3)].iter().all(|(of, i)| a.pos.get(*i).is_none_or(|w| x[*of] == **w));
+            let all: Vec<Value> = r["pending"].as_array().into_iter().flatten().filter(|x| asked(x)).cloned().collect();
             let lines: Vec<String> = all
                 .iter()
                 .map(|x| {
@@ -754,11 +741,14 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                     format!("{n} {v}  {}", hub.page(n, v))
                 })
                 .collect();
-            out(json, &if lines.is_empty() { "no release waits for an approval".to_string() } else { lines.join("\n") }, r);
+            let none = || format!("no release{} waits for an approval", if arg.is_empty() { String::new() } else { format!(" {}", a.pos[2..].join(" ")) });
+            let text = if lines.is_empty() { none() } else { lines.join("\n") };
+            r["pending"] = Value::Array(all);
+            out(json, &text, r);
             Ok(0)
         }
-        Some("handover") => {
-            let Some(name) = arg else { return Err(usage("which library? shadow lib handover acme/text")) };
+        "handover" => {
+            let name = arg;
             let reg = require_registry(registry.as_ref(), "hand it over in")?;
             on_hub(ws, reg)?;
             // The key that signed its releases: never one made now.
@@ -780,9 +770,9 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             );
             Ok(0)
         }
-        Some("search") => {
+        "search" => {
             let reg = require_registry(registry.as_ref(), "search")?;
-            let q = arg.unwrap_or_default().to_lowercase();
+            let q = a.pos[2..].join(" ").to_lowercase();
             let mut rows = vec![];
             for n in reg.names().await? {
                 let vs = reg.versions(&n).await?;
@@ -828,16 +818,17 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             out(json, &text, Value::Array(rows));
             Ok(0)
         }
-        Some("name") => {
+        "name" => {
             let map = cb.doc_map(branch).await?;
-            let Some(n) = arg else {
+            let n = arg;
+            if n.is_empty() {
                 let text = match &map.lib {
                     Some(n) => format!("this branch is the library {n}; its docs write its names as `{}.x`", shadow_libs::default_alias(n)),
                     None => "this branch has no library name yet: `shadow lib name <owner/name>`".into(),
                 };
                 out(json, &text, json!({ "name": map.lib, "alias": map.lib.as_deref().map(shadow_libs::default_alias) }));
                 return Ok(0);
-            };
+            }
             shadow_libs::check_lib_name(n)?;
             let name = n.to_string();
             cb.update_docs(branch, &mut |_, base| {
@@ -859,6 +850,6 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             out(json, &text, json!({ "name": n, "alias": alias }));
             Ok(0)
         }
-        Some(other) => Err(usage(&format!("unknown `shadow lib` command `{other}`"))),
+        other => Err(no_verb("lib", other)),
     }
 }

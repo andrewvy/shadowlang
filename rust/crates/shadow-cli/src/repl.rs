@@ -79,10 +79,6 @@ pub async fn eval_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str
 
 /// `shadow repl`: a prompt at a terminal, and else whatever is piped in.
 pub async fn repl_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
-    if let Some(more) = a.pos.get(1) {
-        let help = "`shadow eval '<code>'` runs code that you give it, and `shadow repl < file` what is in a file";
-        return Err(err_help("usage", format!("`shadow repl` takes no arguments, and got `{more}`"), "S0801", &[help]));
-    }
     let session = Arc::new(Mutex::new(session(ws, a, branch).await?));
     let at_terminal = std::io::stdin().is_terminal();
     let look = look(ws);

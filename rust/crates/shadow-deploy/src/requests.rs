@@ -790,8 +790,8 @@ async fn offered_before(store: &dyn ObjectStore, o: &Opening, offer: &Offer) -> 
         }
         let same = r.revisions.last().is_some_and(|l| l.heads == offer.heads && l.docs == offer.docs);
         if r.state == "open" {
-            let next = if same { "offers all that it has".into() } else { format!("shadow request revise {} offers what it has now", r.n) };
-            let text = format!("'{}' is offered for {} already, as request #{}: {next}", r.source, r.target, r.n);
+            let next = if same { String::new() } else { format!(": shadow request revise {} offers what it has now", r.n) };
+            let text = format!("'{}' is offered for {} already, as request #{}{next}", r.source, r.target, r.n);
             return Ok(Some(Box::new(ShadowError::new("usage", text, None, About::Request(r.n).detail(), DiagParts::default()))));
         }
         if let Some(by) = rejected_by_person(&r).filter(|_| same) {

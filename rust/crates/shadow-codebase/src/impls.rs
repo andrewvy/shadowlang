@@ -5,10 +5,11 @@
 //! to come to the same one: a `std.Map` that is filled in one order can't be read in another. The
 //! same goes for `Encode` and `Decode`, as one function reads the JSON that another wrote, and for
 //! what goes in and out of an app (`Form`, `Extract`, `Respond`), as a route goes by the impls that
-//! are there when it is promoted. So once a type gets an impl of its own (or loses it), the code
-//! that used the other one is checked again and follows, as the callers of anything that moves do.
-//! It makes no difference whether an edit, another branch or a library brings the impl, or the
-//! code.
+//! are there when it is promoted. And the same text gives the same code whenever it was saved, also
+//! where it only shows a value. So once a type gets an impl of its own of any trait (or loses it),
+//! the code that used the other one is checked again and follows, as the callers of anything that
+//! moves do. It makes no difference whether an edit, another branch or a library brings the impl, or
+//! the code.
 //!
 //! An impl that can't follow its type to a new version is left behind. Until it is changed or
 //! deleted, nothing goes by the type's structure in its place ([`LeftBehind`]).
@@ -34,12 +35,12 @@ use shadow_core::error::{DiagParts, Help, Span};
 use shadow_lang::core::{DerivedDict, by_hash, is_builtin_typedef, left_out_of, walk_derived, walk_expr, walk_type, written_type};
 use shadow_lang::lint::Finding;
 use shadow_lang::print::Names;
-use shadow_lang::typecheck::{check_term, counts_later, only_from_its_library, values_depend_on};
+use shadow_lang::typecheck::{check_term, only_from_its_library, values_depend_on};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// The impls of types that all code goes by, by what each is for (`trait|head`).
+/// The impls of types that code goes by, by what each is for (`trait|head`).
 pub(crate) type OwnImpls = HashMap<String, String>;
 
 /// The impls of a codebase's own that are still for an earlier version of their type or their trait:
@@ -202,16 +203,15 @@ impl Codebase {
         chosen.into_values().filter(|c| !c.over.is_empty()).map(|c| c.name.to_string()).collect()
     }
 
-    /// What `h` is an impl for, if all code goes by it.
-    fn agreed(&self, h: &str) -> Option<String> {
-        let d = self.term(h).filter(|d| d.impl_.as_ref().is_some_and(|im| counts_later(&im.trait_)))?;
-        impl_key(&d)
+    /// What `h` is an impl for (`trait|head`), if it is one that code goes by without naming it.
+    fn impl_for(&self, h: &str) -> Option<String> {
+        impl_key(&*self.term(h)?)
     }
 
-    /// The impls all code goes by among the definitions of `ns` that are loaded.
+    /// The impls that code goes by among the definitions of `ns` that are loaded.
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         let impls = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Impl));
-        let chosen = self.choose(ns, impls.filter_map(|(n, h)| Some((n.as_str(), self.agreed(h)?, h))));
+        let chosen = self.choose(ns, impls.filter_map(|(n, h)| Some((n.as_str(), self.impl_for(h)?, h))));
         chosen.into_iter().map(|(k, c)| (k, c.what.clone())).collect()
     }
 
@@ -278,14 +278,14 @@ impl Codebase {
         let exports: HashSet<&String> = exports.collect();
         let of_types = |k: &str| k.split_once('|').is_some_and(|(t, h)| values_depend_on(t) && types.contains(h));
         let known = |k: &str| k.split_once('|').is_some_and(|(t, _)| !self.is_type_hash(t) || exports.iter().any(|h| *h == t));
-        let theirs: OwnImpls = exports.iter().filter_map(|h| Some((self.agreed(h)?, (*h).clone()))).filter(|(k, _)| of_types(k)).collect();
+        let theirs: OwnImpls = exports.iter().filter_map(|h| Some((self.impl_for(h)?, (*h).clone()))).filter(|(k, _)| of_types(k)).collect();
         let find = |of: &dyn Fn(&HashSet<&String>) -> bool| theirs.keys().find(|k| of(&HashSet::from([*k]))).cloned();
         let own: HashSet<&String> = ns.iter().filter(|(n, h)| self.kind_of(h) == Some(Kind::Impl) && !self.is_pinned(ns, n)).map(|(_, h)| h).collect();
         let free = |k: &str, x: &String| own.contains(x) && k.split_once('|').is_some_and(|(t, _)| !only_from_its_library(t));
         let tables = TableNames::new(self, ns);
         ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
             let d = self.code(h)?;
-            let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
+            let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.impl_for(&x)?, x)));
             let mut stray = written.filter(|(k, x)| of_types(k) && !free(k, x)).filter(|(k, x)| theirs.get(k).map_or_else(|| known(k), |own| own != x));
             let stray = stray.next().map(|(k, _)| k);
             let key = stray.or_else(|| find(&|k| self.says_built_in(&d, k))).or_else(|| {
@@ -337,7 +337,7 @@ impl Codebase {
         };
         self.load_shallow(near.iter().map(|(_, h)| h)).await?;
         let apart = |n: &str, h: &str| {
-            let stray = |x: &String| old.contains(x) || came(n) && self.agreed(x).is_some_and(|k| now.get(&k) != Some(x));
+            let stray = |x: &String| old.contains(x) || came(n) && self.impl_for(x).is_some_and(|k| now.get(&k) != Some(x));
             self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.code(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
         };
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
@@ -407,12 +407,10 @@ impl Codebase {
     }
 
     /// The terms of `terms` (name, hash) that were written with an impl which `ns` has no more: they
-    /// go by the one that is left, or by the structure of the type. What uses an impl for an
-    /// earlier version of its type was left behind with it, and stays so until it is written again.
+    /// go by the one that is left, or by the structure of the type.
     pub(crate) async fn on_gone_impls(&mut self, ns: &NsMap, terms: &[(&String, &String)], refs: &Refs<'_>) -> CbResult<IndexSet<String>> {
         let is_impl = |cb: &Codebase, h: &str| cb.kind_of(h) == Some(Kind::Impl);
-        let current = |n: &str, h: &str| self.term(h).is_some_and(|d| self.outdated(ns, refs, n, &d).is_none());
-        let gone: HashSet<&str> = refs.gone(ns).filter(|(n, h)| is_impl(self, h) && current(n, h)).map(|(_, h)| h).collect();
+        let gone: HashSet<&str> = refs.gone(ns).filter(|(_, h)| is_impl(self, h)).map(|(_, h)| h).collect();
         if gone.is_empty() && !refs.any_came() {
             return Ok(IndexSet::new());
         }
@@ -439,7 +437,7 @@ impl Codebase {
         }
         gone.extend(came.calls.values().flatten().filter(|(_, c)| c.names().iter().any(|n| !ns.contains_key(n))).map(|(h, _)| h));
         self.load_shallow(new.iter().chain(&gone)).await?;
-        if new.iter().any(|h| self.agreed(h).is_some()) || gone.iter().any(|h| self.kind_of(h) == Some(Kind::Impl)) {
+        if new.iter().any(|h| self.impl_for(h).is_some()) || gone.iter().any(|h| self.kind_of(h) == Some(Kind::Impl)) {
             return Ok(true);
         }
         let code: Vec<(&String, Arc<TermDef>)> = came.calls.keys().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.code(h)?))).collect();
@@ -499,9 +497,7 @@ fn is_for(key: &str, trait_: &str) -> bool {
 fn needs_built_in(d: &TermDef) -> bool {
     let mut hit = false;
     walk_expr(&d.body, &mut |e| {
-        if let ExprKind::Derive { trait_, ty, .. } = &e.k
-            && counts_later(trait_)
-        {
+        if let ExprKind::Derive { ty, .. } = &e.k {
             walk_type(ty, &mut |t| hit |= matches!(t, Type::Named { h, .. } if !is_builtin_typedef(h)));
         }
     });

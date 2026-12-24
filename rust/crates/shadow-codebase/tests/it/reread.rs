@@ -146,15 +146,17 @@ async fn code_that_its_text_does_not_give_is_found() {
     let Some((name, Mismatch::Left { .. })) = misread(&mut cb).await else { panic!("both callers are to-dos") };
     assert_eq!(name, "eighth");
 
-    // It shows a key the built-in way, though there is an `impl` for that by now.
-    let mut cb = saved(&[
-        source("type Key = { name: Text }\nfn shown(k: Key): Text { Show.show(k) }\nfn twice(k: Key): Text { shown(k) ++ shown(k) }"),
-        source("impl Show<Key> { fn show(k: Key): Text { k.name } }"),
-    ])
-    .await;
-    assert_eq!(misread(&mut cb).await, Some(("shown".into(), Mismatch::Moved)));
-    cb.edit("main", &source("fn shown(k: Key): Text { Show.show(k) }")).await.unwrap();
+    // It shows a key the built-in way, though there is an `impl` for that by now. Builds before 1.0
+    // left code so.
+    let shown = "fn shown(k: Key): Text { Show.show(k) }\nfn twice(k: Key): Text { shown(k) ++ shown(k) }";
+    let mut cb = saved(&[source(&format!("type Key = {{ name: Text }}\n{shown}"))]).await;
+    let before = main_of(&mut cb).await;
+    cb.edit("main", &source("impl Show<Key> { fn show(k: Key): Text { k.name } }")).await.unwrap();
     assert_eq!(misread(&mut cb).await, None);
+    let mut ns = main_of(&mut cb).await;
+    ns.extend(["shown", "twice"].map(|n| (n.to_string(), before[n].clone())));
+    let m = cb.misread(&ns.for_release()).await.unwrap().unwrap();
+    assert_eq!((m.name.as_str(), m.how), ("shown", Mismatch::Moved));
 
     // Nobody can write this name, and no edit gives it.
     let mut cb = saved(&[source("fn f(n: Int): Int { n }")]).await;

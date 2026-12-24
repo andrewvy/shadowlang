@@ -7,7 +7,7 @@
 //! is ever typed or pasted.
 
 use crate::clone::{Wrote, has_no_code, is_empty, says, write_branch};
-use crate::flags::quoted;
+use crate::flags::{no_verb, quoted};
 use crate::hublink::{Linked, Own, count, link, list};
 use crate::term::aside;
 use crate::workspace::{R, err, err_help, folder_of, open_workspace, read_config, workspace_root, write_config};
@@ -490,6 +490,14 @@ async fn my_projects(me: &Value) -> R<Vec<String>> {
     Ok(out)
 }
 
+/// An organization's name and its project's, of `<org>/<project>`.
+fn both_names(slug: &str) -> R<(&str, &str)> {
+    let both = slug.split_once('/').filter(|(org, project)| slug_ok(org) && slug_ok(project));
+    both.ok_or_else(|| {
+        err_help("usage", format!("{} doesn't name a project", quoted(slug)), "S0801", &["a project is `<org>/<name>`: lowercase letters, digits and dashes"])
+    })
+}
+
 /// The project someone means: `<org>/<project>`, a project of their own by its name alone, or the
 /// address of its page.
 pub fn project_slug(s: &HubSession, name: &str) -> R<String> {
@@ -527,10 +535,10 @@ fn folder_uses(s: &HubSession) -> Option<String> {
 }
 
 /// The project that a command is about: the one it names, or else the one this folder uses.
-pub fn project_of(s: &HubSession, named: Option<&str>, usage: &str) -> R<String> {
+pub fn project_of(s: &HubSession, named: Option<&str>) -> R<String> {
     match named {
         Some(n) => project_slug(s, n),
-        None => folder_uses(s).ok_or_else(|| err_help("usage", "this folder uses no project: say which", "S0801", &[usage])),
+        None => folder_uses(s).ok_or_else(|| err_help("usage", "this folder uses no project: say which", "S0801", &["`--project <org>/<project>` names it"])),
     }
 }
 
@@ -753,19 +761,15 @@ async fn operator_command(a: &Args) -> R<Option<u8>> {
         return Ok(Some(0));
     }
     if sub == "plan" {
-        let (Some(org), Some(plan)) = (p(2), p(3)) else { return Err(err("usage", "shadow hub plan <org> <free|pro|unlimited>")) };
+        let (org, plan) = (p(2).unwrap_or_default(), p(3).unwrap_or_default());
         let o = operator(a)?;
         call_api(&o.url, &o.token, "POST", "/v1/hub/plan", Some(json!({ "org": org, "plan": plan }))).await?;
         println!("{org} is on the {plan} plan");
         return Ok(Some(0));
     }
     if sub == "project" && p(2) == Some("delete") {
-        let usage = || err("usage", "shadow hub project delete <org>/<project> [--yes]   (the Hub's operator, with SHADOW_HUB_OPERATOR_TOKEN)");
-        let slug = p(3).ok_or_else(usage)?;
-        let (org, name) = slug.split_once('/').ok_or_else(usage)?;
-        if org.is_empty() || name.is_empty() || name.contains('/') {
-            return Err(usage());
-        }
+        let slug = p(3).unwrap_or_default();
+        let (org, name) = both_names(slug)?;
         let o = operator(a)?;
         if !confirmed(a, slug, &format!("This deletes {} on {} for good: its code, environments, data, keys and tokens.", bold(slug), host_of(&o.url)))? {
             return Ok(Some(1));
@@ -779,8 +783,7 @@ async fn operator_command(a: &Args) -> R<Option<u8>> {
         return Ok(Some(0));
     }
     if sub == "org" && p(2) == Some("delete") {
-        let usage = || err("usage", "shadow hub org delete <org> [--yes]   (the Hub's operator, with SHADOW_HUB_OPERATOR_TOKEN)");
-        let org = p(3).filter(|o| !o.is_empty() && !o.contains('/')).ok_or_else(usage)?;
+        let org = p(3).filter(|o| slug_ok(o)).ok_or_else(|| err("usage", "an organization's name has only lowercase letters, digits and dashes"))?;
         let o = operator(a)?;
         if !confirmed(
             a,
@@ -808,12 +811,12 @@ async fn operator_command(a: &Args) -> R<Option<u8>> {
         eprintln!("{}", dim(&format!("  Its name stays taken, so nobody else can become {org}.")));
         return Ok(Some(0));
     }
+    // With --dir it is a token of the one store in that folder (hubcli.rs).
     if sub == "token"
+        && !a.has("dir")
         && let Some(project) = a.flag("project")
     {
-        let Some(principal) = p(2) else {
-            return Err(err("usage", "shadow hub token --project <org>/<project> <agent:name|runtime:name> --scopes read,write [--env dev,..]"));
-        };
+        let principal = p(2).unwrap_or_default();
         let o = operator(a)?;
         let list = |v: &str| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
         let scopes = list(a.flag("scopes").unwrap_or("read,write"));
@@ -885,20 +888,17 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
     if sub.is_empty() && pos.first().map(String::as_str) == Some("hub") {
         return Ok(Some(status(a.on("json")).await?));
     }
-    if sub == "token" && matches!(p(2), Some("create" | "ls" | "rm")) && !a.has("dir") {
+    if sub == "token" && matches!(p(2), Some("create" | "ls" | "rm")) {
         return Ok(Some(project_tokens(a).await?));
     }
-    // The operator's commands go to the Hub's API, unless --dir names a store's own directory
-    // (`shadow hub token --dir`, a single-project store) or --hub-env runs them in the Hub's
+    // The operator's commands go to the Hub's API, unless --hub-env runs them in the Hub's
     // environment (deprecated).
-    let rust_dir = a.has("dir") || env_var("SHADOW_STORE_DIR").is_some();
-    if !rust_dir
-        && !a.has("hub-env")
+    if !a.has("hub-env")
         && let Some(code) = operator_command(a).await?
     {
         return Ok(Some(code));
     }
-    if sub == "invite" && !a.has("dir") {
+    if sub == "invite" {
         // With an operator token, as the operator: anyone into any org, or an account of their own.
         let op = match operator_token(a)? {
             Some(_) => Some(operator(a)?),
@@ -939,10 +939,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         }
         let org = p(2).or(a.flag("org"));
         if org.is_none() && op.is_none() {
-            return Err(err(
-                "usage",
-                "shadow hub invite <org> [--role member|viewer|admin|owner] [--note who-for] | invite ls [org] | invite rm <id>  (an operator, with SHADOW_HUB_OPERATOR_TOKEN: invite [<org>] for an account of their own or into any org)",
-            ));
+            return Err(err_help("usage", "say which organization to invite them to", "S0801", &["`shadow hub invite acme --role member`"]));
         }
         let role = a.flag("role").unwrap_or("member");
         let mut body = match org {
@@ -985,8 +982,8 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
             eprintln!("{} Signed out that session.", green("✓"));
             return Ok(Some(0));
         }
-        if p(2).is_some() {
-            return Err(err("usage", "shadow hub sessions | sessions rm <id>"));
+        if let Some(other) = p(2) {
+            return Err(no_verb("hub sessions", other));
         }
         let r = hub_api("GET", "/v1/hub/sessions", None).await?;
         for x in r["sessions"].as_array().cloned().unwrap_or_default() {
@@ -1033,7 +1030,6 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
             );
             return Ok(Some(0));
         }
-        return Err(err("usage", "shadow hub org create <name> | org show <name>"));
     }
     if sub == "member" {
         let (op, org, handle) = (p(2), p(3), p(4));
@@ -1049,9 +1045,8 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
             println!("removed {handle} from {org}{}", if n > 0 { format!("; revoked {} issued to them", count(n, "token")) } else { String::new() });
             return Ok(Some(0));
         }
-        return Err(err("usage", "shadow hub member add <org> <handle> [--role owner|admin|member|viewer] | member rm <org> <handle>"));
     }
-    if sub == "project" && p(2) == Some("create") && !a.has("dir") {
+    if sub == "project" && p(2) == Some("create") {
         return Ok(Some(create_project(a, p(3)).await?));
     }
     if sub == "project" && matches!(p(2), None | Some("ls")) {
@@ -1067,10 +1062,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         && let Some(slug) = p(3)
     {
         // Who may look at a project's pages: its org (private, the default) or anyone (public).
-        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
-        if org.is_empty() || name.is_empty() {
-            return Err(err("usage", "shadow hub project public|private <org>/<name>"));
-        }
+        let (org, name) = both_names(slug)?;
         hub_api("POST", &format!("/v1/hub/orgs/{}/projects/{}/visibility", enc(org), enc(name)), Some(json!({ "visibility": v }))).await?;
         let who = if v == "public" {
             "anyone can see its code, environments and requests; tokens, settings and data stay private"
@@ -1085,7 +1077,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
     {
         // An org's own bucket for a project. The key comes from the environment, never the command line
         // (which other users of the machine can see), and the Hub never shows it again.
-        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
+        let (org, name) = both_names(slug)?;
         let at = format!("/v1/hub/orgs/{}/projects/{}/bucket", enc(org), enc(name));
         match p(2) {
             Some("show") => {
@@ -1117,7 +1109,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
                 );
                 return Ok(Some(0));
             }
-            _ => return Err(err("usage", "shadow hub bucket set <org>/<project> <bucket address> | bucket show <org>/<project> | bucket rm <org>/<project>")),
+            _ => {}
         }
     }
     if sub == "registry"
@@ -1126,7 +1118,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         // Use the Hub's public registry, or an org's private one, for `shadow lib` in this workspace.
         let s = hub_session()?;
         if !slug_ok(name) {
-            return Err(err("usage", "shadow hub registry public | shadow hub registry <org>"));
+            return Err(err_help("usage", "say whose registry: `public`, or an organization", "S0801", &["`shadow hub registry public`"]));
         }
         let root = workspace_root();
         let mut cfg = read_config(&root);
@@ -1182,7 +1174,7 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
     let json = a.on("json");
     let root = workspace_root();
     let Some(name) = name.map(str::to_string).or_else(|| folder_project(&root)) else {
-        return Err(err("usage", "shadow hub project create [<org>/]<name>"));
+        return Err(err_help("usage", "say what the project is to be called", "S0801", &["`shadow hub project create guestbook`"]));
     };
     let slug = project_slug(&s, &name)?;
     let (org, project) = slug.split_once('/').unwrap_or_default();
@@ -1218,7 +1210,6 @@ async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
 
 /// `shadow hub token create|ls|rm`: a project's tokens, for agents and servers.
 async fn project_tokens(a: &Args) -> R<u8> {
-    let usage = "shadow hub token create [<org>/<project>] <agent:name|runtime:name> [--scopes read,write] [--env dev,staging] | token ls [<org>/<project>] | token rm [<org>/<project>] <id>";
     let s = hub_session()?;
     let json = a.on("json");
     let op = a.pos.get(2).map(String::as_str).unwrap_or("");
@@ -1228,7 +1219,7 @@ async fn project_tokens(a: &Args) -> R<u8> {
         ("ls", [_]) | (_, [_, _]) => Some(rest.remove(0)),
         _ => a.flag("project"),
     };
-    let slug = project_of(&s, named, usage)?;
+    let slug = project_of(&s, named)?;
     let (org, project) = slug.split_once('/').unwrap_or_default();
     let at = format!("/v1/hub/orgs/{}/projects/{}/tokens", enc(org), enc(project));
     let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
@@ -1288,7 +1279,7 @@ async fn project_tokens(a: &Args) -> R<u8> {
             eprintln!("\nWhere {principal} runs, set:\n  SHADOW_STORE={store}\n  SHADOW_STORE_TOKEN=<the token>\n  SHADOW_AS={principal}");
             Ok(0)
         }
-        _ => Err(err("usage", usage)),
+        _ => Err(no_verb("hub token", op)),
     }
 }
 

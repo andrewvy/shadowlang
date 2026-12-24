@@ -528,7 +528,7 @@ async fn whatever_waits_is_in_one_list() {
     let as_it_is = w.run("agent:claude", &["request", "revise", "polite"]).with(1);
     assert!(as_it_is.err.contains("request #1 already offers everything"), "{}", as_it_is.err);
     let e = w.run("agent:claude", &["request", "open", "polite"]).with(1);
-    assert!(e.err.contains("'polite' is offered for main already, as request #1: offers all that it has"), "{}", e.err);
+    assert!(e.err.contains("'polite' is offered for main already, as request #1\n"), "{}", e.err);
 
     let id = |e: Ended| serde_json::from_str::<Value>(&e.with(3).out).unwrap()["request"].as_str().unwrap().to_string();
     let grant = id(w.run("human:morgan", &["env", "set", "prod", "--grant", "+Clock", "--json"]));

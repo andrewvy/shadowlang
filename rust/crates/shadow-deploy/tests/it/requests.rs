@@ -360,7 +360,7 @@ async fn a_request_without_a_title_says_what_its_only_change_does() {
 
     // A branch is offered once. What a person rejected isn't offered again as it was.
     let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();
-    assert_eq!(e.message(), "'b' is offered for main already, as request #1: offers all that it has");
+    assert_eq!(e.message(), "'b' is offered for main already, as request #1");
     assert_eq!(e.detail["request"], 1);
     requests::reject(cb.store.as_ref(), 1, say("human:ada", "Nine is enough")).await.unwrap();
     let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();

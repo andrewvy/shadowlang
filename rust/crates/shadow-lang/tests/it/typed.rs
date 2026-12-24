@@ -29,7 +29,7 @@ fn what_a_file_holds_is_read_as_in_a_file() {
 #[test]
 fn code_goes_on_only_if_more_could_make_it_right() {
     let on = |src: &str| goes_on(src, &parse_typed(src).err().unwrap_or_else(|| panic!("{src} is whole")));
-    for src in ["f(1,", "1 +", "let x =", "fn f(): Int {", "\"\"\"a", "match x {", "[1, 2", "<p>a", "let x = <p>a", "<p class="] {
+    for src in ["f(1,", "1 +", "let x =", "fn f(): Int {", "\"\"\"a", "match x {", "[1, 2", "<p>a", "let x = <p>a", "<p"] {
         assert!(on(src), "{src}");
     }
     for src in ["f(1))", "\"a", "1 + ]", "fn f() }"] {

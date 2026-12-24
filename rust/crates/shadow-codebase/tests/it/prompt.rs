@@ -50,7 +50,7 @@ async fn an_expression_has_the_type_and_the_effects_that_it_performs() {
         ("[]", "List<a> / {}"),
         ("<p>Hi</p>", "Html / {}"),
         ("[<p>Hi</p>, <br />]", "List<Html> / {}"),
-        ("<button onclick={1}>One</button>", "Html<Int> / {}"),
+        ("<button on:click={1}>One</button>", "Html<Int> / {}"),
     ] {
         assert_eq!(is(&mut cb, &[], src).await, what, "{src}");
     }

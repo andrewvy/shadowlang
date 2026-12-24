@@ -111,7 +111,7 @@ fn a_mistake_leaves_the_rest_as_it_was() {
     }
     assert!(wrong.contains(":nothing"));
     let o = shadow(tmp.path(), &["repl", "a.shd"], "");
-    assert!(!o.status.success() && text(&o.stderr).contains("shadow eval"));
+    assert!(!o.status.success() && text(&o.stderr).contains("a.shd"));
 }
 
 #[test]
@@ -173,8 +173,10 @@ fn typed_at_a_terminal(work: &Path, steps: &[(&str, &str)]) -> String {
             terminal.write_all(b"\x1b[5;1R").unwrap();
         }
         shown.push_str(&new);
-        if let Some((_, typed)) = next.filter(|(sees, _)| shown[from..].contains(sees)) {
-            from = shown.len();
+        while let Some((sees, typed)) = next
+            && let Some(at) = shown[from..].find(sees)
+        {
+            from += at + sees.len();
             terminal.write_all(typed.as_bytes()).unwrap();
             next = steps.next();
         }
@@ -188,17 +190,20 @@ fn typed_at_a_terminal(work: &Path, steps: &[(&str, &str)]) -> String {
 #[test]
 fn at_a_terminal_it_completes_names_and_says_what_is_wrong() {
     let tmp = project();
+    // It reads keys from here on.
+    const PROMPT: &str = "\x1b[?2004h";
     let steps = [
-        (":help", "greet(1)"),
+        (PROMPT, "greet(1)"),
         // Before it is sent, the line has its first mistake below it.
         ("expected `Text`, found `Int`", "\x15gre\t"),
         ("greet", "(\"Ada\")"),
         (": Text", "\r"),
-        ("\"Hello, Ada!\"", "fn two(): Int {\r2 }\r"),
-        ("two : fn() -> Int", "tw\x12gre"),
+        ("\"Hello, Ada!\"", ""),
+        (PROMPT, "fn two(): Int {\r2 }\r"),
+        ("two : fn() -> Int", ""),
+        (PROMPT, "tw\x12gre"),
         ("greet(\"Ada\")", "\x03"),
-        // The next prompt.
-        ("\x1b[?2004h", "\x04"),
+        (PROMPT, "\x04"),
     ];
     let left = typed_at_a_terminal(tmp.path(), &steps);
     assert!(left.contains("not saved: two"), "{left:?}");

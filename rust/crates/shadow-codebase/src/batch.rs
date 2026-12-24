@@ -16,7 +16,7 @@ use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
 use shadow_lang::core::{DerivedDict, children, walk_expr, walk_term_types, walk_type};
 use shadow_lang::flows::{facts_of, worth_storing};
-use shadow_lang::lint::{Finding, LintEnv, lint_recursion, lint_term};
+use shadow_lang::lint::{Finding, LintEnv, lint_endless, lint_term};
 use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_goes_on, check_term, tick};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -158,9 +158,19 @@ impl Batch {
 
     /// The typed holes and lint findings of the edited definitions, in the order they were written.
     pub fn found(&mut self, cx: &Around, holes: &mut Vec<Hole>, findings: &mut Vec<(String, Finding)>) {
+        // Only definitions of this edit can lead back to one of them, and what they call may be
+        // checked after them.
+        let near = |e: &Expr| matches!(e.k, ExprKind::BRef { .. });
+        let mut told: HashSet<String> = HashSet::new();
         for n in cx.edited {
-            let Some((h, f)) = self.found.remove(n) else { continue };
+            let Some((h, mut f)) = self.found.remove(n) else { continue };
             holes.extend(h);
+            if !told.contains(n)
+                && let Some((endless, through)) = lint_endless(n, &Expr::new(ExprKind::BRef { name: n.clone(), d: None }), &self.env(cx), &near)
+            {
+                f.push(endless);
+                told.extend(through);
+            }
             findings.extend(f.into_iter().map(|f| (n.clone(), f)));
         }
     }
@@ -323,9 +333,7 @@ impl Batch {
             names: &env,
             queries: cx.base.queries(),
         };
-        let mut found = lint_term(n, &p.d, p.test, &lints);
-        found.extend(lint_recursion(n, &r.def, None, &lints));
-        (holes, found)
+        (holes, lint_term(n, &p.d, p.test, &lints))
     }
 
     /// The definitions of the batch that use `n`, directly or through others of it.

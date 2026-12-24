@@ -20,7 +20,6 @@ use shadow_core::hash::{current_version, hash_of, split_hash, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
-use shadow_lang::typecheck::counts_later;
 use shadow_lang::{is_name, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -134,9 +133,9 @@ impl Codebase {
     /// Those of these definitions that can't be saved again from their own text, or come out as
     /// others. They are of `ns` or reached from there, and none is a library's.
     ///
-    /// Unlike a release, a codebase may have code that was left on older versions of what it uses,
-    /// or that was saved before an impl it would go by now. So what has no name is given one, and
-    /// what comes out as another definition is looked at again with what it was saved with.
+    /// Unlike a release, a codebase may have code that was left on older versions of what it uses.
+    /// So what has no name is given one, and what comes out as another definition is looked at again
+    /// with what it was saved with.
     pub async fn unread(&mut self, ns: &NsMap, among: &IndexSet<String>) -> CbResult<Vec<Misread>> {
         let among_all: Vec<&String> = among.iter().collect();
         let key = hash_of(&json!(["unread", current_version(), ns.digest(), among_all]));
@@ -334,9 +333,9 @@ impl Codebase {
         (out, texts, shown)
     }
 
-    /// `ns` as it was for these definitions when they were saved: without the impls of a type that
-    /// came later, and with the version of a table or of an impl that they use. Functions and
-    /// tests that they don't use are left out, as an edit goes through all that is there.
+    /// `ns` as it was for these definitions when they were saved: with the version of a table or of
+    /// an impl that they use. Functions and tests that they don't use are left out, as an edit goes
+    /// through all that is there.
     fn as_saved(&self, ns: &NsMap, own: &Texts) -> NsMap {
         let uses: HashSet<String> = own.iter().flat_map(|(_, h)| self.refers_to(h).into_iter().chain([h.clone()])).collect();
         // One table counts of those made with a name, and one impl of a trait for a type (`trait|type`).
@@ -356,14 +355,11 @@ impl Codebase {
                 versions.entry(of).or_default().push((n, h));
             }
         }
-        for (of, versions) in &versions {
-            let used = versions.iter().find(|(_, h)| uses.contains(*h)).map(|(_, h)| *h);
-            // All code goes by the impls of most traits, so code that doesn't go by one of those says
-            // so by not being what its text gives.
-            if used.is_none() && of.split_once('|').is_none_or(|(trait_, _)| counts_later(trait_)) {
-                continue;
-            }
-            out.extend(versions.iter().filter(|(_, h)| Some(*h) != used).map(|(n, _)| *n));
+        for versions in versions.values() {
+            // Code that would go by one of them now and doesn't says so by not being what its text
+            // gives.
+            let Some((_, used)) = versions.iter().find(|(_, h)| uses.contains(*h)) else { continue };
+            out.extend(versions.iter().filter(|(_, h)| h != used).map(|(n, _)| *n));
         }
         let mut then = ns.clone();
         then.retain(|n, _| !out.contains(n.as_str()));

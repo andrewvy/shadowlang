@@ -1,7 +1,7 @@
 //! `shadow schedules`, `shadow jobs` and `shadow workflows`: what runs outside requests, read
 //! where the environment's server keeps it (this folder, or what --data or SHADOW_DATA names).
 
-use crate::workspace::{DEV_ENV, Error, R, Workspace, err, open_data_store};
+use crate::workspace::{DEV_ENV, Error, R, Workspace, err, err_help, open_data_store};
 use serde_json::{Value, json};
 use shadow_core::short_hash;
 use shadow_deploy::records::EnvRecord;
@@ -100,16 +100,14 @@ pub async fn jobs_command(ws: &mut Workspace, pos: &[String], data: Option<&str>
     let sub = pos.get(1).map(String::as_str).unwrap_or("");
     match sub {
         "retry" | "drop" => {
-            let env = pos
-                .get(2)
-                .cloned()
-                .ok_or_else(|| err("usage", format!("shadow jobs {sub} <env> <job number{}>", if sub == "drop" { "|function name" } else { "" })))?;
-            let what = pos.get(3).cloned().ok_or_else(|| err("usage", format!("shadow jobs {sub} {env} <job number>")))?;
+            let [env, what] = [2, 3].map(|i| pos.get(i).cloned().unwrap_or_default());
             let rec = record(ws, &env).await?;
             let store = data_store(ws, data)?;
             let now = now_ms();
             if sub == "retry" {
-                let seq: i64 = what.parse().map_err(|_| err("usage", "shadow jobs retry <env> <job number>"))?;
+                let seq: i64 = what
+                    .parse()
+                    .map_err(|_| err_help("usage", format!("{what} is not the number of a job"), "S0801", &[&format!("`shadow jobs {env}` lists them")]))?;
                 let entry =
                     bg::get_entry(store.as_ref(), &env, seq).await.map_err(store_err)?.ok_or_else(|| err("missing", format!("no job {seq} in {env}")))?;
                 // The failed job stays recorded; a fresh copy goes on the queue.
@@ -213,8 +211,7 @@ fn flow_line(s: &RunState, names: &HashMap<String, String>) -> String {
 pub async fn workflows_command(ws: &mut Workspace, pos: &[String], data: Option<&str>) -> R<(String, Value)> {
     let sub = pos.get(1).map(String::as_str).unwrap_or("");
     if sub == "cancel" {
-        let env = pos.get(2).cloned().ok_or_else(|| err("usage", "shadow workflows cancel <env> <run>"))?;
-        let run = pos.get(3).cloned().ok_or_else(|| err("usage", format!("shadow workflows cancel {env} <run>")))?;
+        let [env, run] = [2, 3].map(|i| pos.get(i).cloned().unwrap_or_default());
         if !bg::run_id_ok(&run) {
             return Err(err("usage", format!("{run} is not a run id (they look like wf_1766246400000_abc123)")));
         }
