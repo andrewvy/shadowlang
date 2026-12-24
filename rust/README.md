@@ -134,7 +134,7 @@ recompile; GitHub keeps a pull request's entries to that pull request).
 | --- | --- |
 | `crates/shadow-core` | Canonical JSON, versioned hashes (`sh2_` written, `sh1_` read), `stripNames`/`defKey`, content-address checks, the file store, the stored AST types |
 | `crates/shadow-store` | The store interface; memory, directory and bucket stores (S3, R2, GCS and other S3-compatible services) with SigV4; the local cache; format 2 (code in zstd packs, namespaces as changes: see `docs/storage.md`); the store check |
-| `crates/shadow-lang` | The front end: lexer, parser, name resolution, typechecker, label checks, lints, printer and diagnostics |
+| `crates/shadow-lang` | The front end: lexer, parser, name resolution, typechecker, label checks, lints, printer and diagnostics, and what two changes to one definition are together |
 | `crates/shadow-codebase` | Definitions by hash, namespaces, branches, and edits: resolve, check, lint and hash a patch, propagate it to dependents, move a branch by compare-and-swap; change sets (`changes.rs`: commuting changes, pick, back-out, held conflicts) |
 | `crates/shadow-runtime` | The tier 1 bytecode compiler (`compile.rs`, on by default) and the evaluator it falls back to (in coroutines), jets, builtins, effect handlers, typed tables in the store, promote/rollback table checks. `live/` is the script of every page, in Shadowlang: `data/live.js` is made from it (`LIVE_SCRIPT=write cargo test -p shadow-libs --test it live_script`) |
 | `crates/shadow-deploy` | Keys, SSHSIG, passkeys, the trust log, Hub records, environments (promote, configure, rollback, approvals, evidence), upkeep, deployment files |

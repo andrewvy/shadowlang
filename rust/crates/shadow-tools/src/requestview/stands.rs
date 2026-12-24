@@ -8,7 +8,7 @@ use shadow_core::text::{counted, line};
 use shadow_deploy::branches::check_name;
 use shadow_deploy::look::Look;
 use shadow_deploy::records::{Needs, TestResult};
-use shadow_deploy::requests::{ApprovalState, Checks, Failing, Request, View};
+use shadow_deploy::requests::{ApprovalState, Checks, Failing, Request, View, waiting_for};
 use shadow_deploy::review::unconfirmed_lines;
 use shadow_deploy::tested::{failed, failures, pass};
 
@@ -129,6 +129,9 @@ fn approval(r: &Request, a: &ApprovalState, look: &Look) -> String {
     let by = people(look, &a.approved_by);
     if a.covered {
         return look.done(&format!("Approved by {by}"));
+    }
+    if !a.unseen.is_empty() {
+        return heed(look, &waiting_for(r, a));
     }
     let what = if a.when == "always" { "every change" } else { "an agent's changes" };
     let whose = match (a.needed, a.not_initiator) {

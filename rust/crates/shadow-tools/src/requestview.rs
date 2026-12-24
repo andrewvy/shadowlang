@@ -10,9 +10,9 @@ mod theirs;
 pub use stands::standing;
 pub use theirs::theirs;
 
-use diff::{among, definition};
+use diff::{Too, among, definition};
 use serde_json::{Value, json};
-use shadow_codebase::Change;
+use shadow_codebase::{Change, Held};
 use shadow_core::error::ShadowError;
 use shadow_core::text::{self, plain};
 use shadow_deploy::comments::{self, About, Comment, Verdict, is_machine};
@@ -205,8 +205,9 @@ async fn merge_request(envs: &mut Environments, n: u64, all: bool, to: &Reader) 
     // What people said about a definition stands below it.
     let below = |c: &&Comment| whole && o.names.iter().any(|e| !among(e, std::slice::from_ref(*c)).is_empty());
     let target = |e: &Entry| {
-        let held = v.held.iter().any(|h| h.name == e.name || Some(&h.name) == e.renamed_from.as_ref());
-        held.then_some(r.target.as_str())
+        let among = |names: &[Held]| names.iter().any(|h| h.name == e.name || Some(&h.name) == e.renamed_from.as_ref());
+        let too = if among(&v.held) { Some(Too::Apart(&r.target)) } else { None };
+        too.or_else(|| among(&v.both).then_some(Too::Kept(&r.target)))
     };
     match whole {
         true => parts.extend(o.names.iter().map(|e| definition(to, e, &among(e, &v.comments), target(e)))),

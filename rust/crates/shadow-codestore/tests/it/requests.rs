@@ -391,9 +391,27 @@ async fn a_conflict_says_what_each_side_changed_it_for() {
     let twelve = EditRequest { source: Some("fn f(): Int { 12 }".into()), author: "agent:a".into(), intent: "Twelve is better".into(), ..Default::default() };
     w.cb.edit("main", &twelve).await.unwrap();
     let (_, v) = call(&w, &writer, "GET", "/v1/requests/1?outline=0", None).await;
-    let sides = v["held"][0]["candidates"].as_array().unwrap();
-    let said: Vec<_> = sides.iter().map(|c| (c["intent"].as_str().unwrap(), c["here"] == true)).collect();
-    assert_eq!((&v["held"][0]["name"], said), (&json!("f"), vec![("Ten instead of one", true), ("Twelve is better", false)]), "{v}");
+    let sides = |v: &Value| v["candidates"].as_array().unwrap().iter().map(|c| (c["intent"].clone(), c["here"].clone())).collect::<Vec<_>>();
+    let ten = (json!("Ten instead of one"), json!(true));
+    assert_eq!((&v["held"][0]["name"], sides(&v["held"][0])), (&json!("f"), vec![ten, (json!("Twelve is better"), json!(false))]), "{v}");
+    let theirs = &v["held"][0]["candidates"][1];
+    assert!(theirs["author"] == "agent:a" && theirs["time"].is_string() && v.get("both").is_none(), "{v}");
+
+    // Where they go together nobody has to settle it, and the page can still say so.
+    let words = "fn many(n: Int): Text { if n < 1 { \"none\" } else { \"lots\" } }";
+    let save = async |cb: &mut Codebase, branch: &str, source: String, intent: &str| {
+        let req = EditRequest { source: Some(source), author: "agent:a".into(), intent: intent.into(), ..Default::default() };
+        cb.edit(branch, &req).await.unwrap();
+    };
+    save(&mut w.cb, "main", words.into(), "Words").await;
+    w.cb.fork("main", "nothing").await.unwrap();
+    save(&mut w.cb, "nothing", words.replace("none", "nothing"), "Say nothing").await;
+    save(&mut w.cb, "main", words.replace("lots", "plenty"), "Say plenty").await;
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "nothing" }))).await;
+    let (_, v) = call(&w, &writer, "GET", "/v1/requests/2?outline=100", None).await;
+    let both = vec![(json!("Say nothing"), json!(true)), (json!("Say plenty"), json!(false))];
+    assert_eq!((&v["both"][0]["name"], sides(&v["both"][0]), &v["held"]), (&json!("many"), both, &json!([])), "{v}");
+    assert!(v["mergeable"] == true && v["names"][0]["code"].to_string().contains("plenty"), "{v}");
 }
 
 /// A program in Shadowlang reads 1 MiB of JSON at once, so a request with more than that to say

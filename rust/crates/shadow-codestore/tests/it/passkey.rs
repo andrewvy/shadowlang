@@ -490,3 +490,55 @@ async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_pas
     assert!(main.contains_key("g"), "Ada's own edit stays");
     svc.close().await;
 }
+
+/// A person approves the code that they read. When `main` changes the same definition while the
+/// page is open, the merge would write something else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_would_write_something_else_by_now_is_read_again() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let agent_token = add_token(&dir, "agent:claude", &["write".into()], None).unwrap();
+    let ada_token = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let (mut agent, mut ada) = (Codebase::new(store(&svc, &agent_token)), Codebase::new(store(&svc, &ada_token)));
+    ada.init().await.unwrap();
+    let words = |few: &str, many: &str| format!("fn many(n: Int): Text {{ if n < 10 {{ \"{few}\" }} else {{ \"{many}\" }} }}");
+    let says = |source: String, author: &str| EditRequest { source: Some(source), author: author.into(), intent: "Words".into(), ..Default::default() };
+    ada.edit("main", &says(words("some", "lots"), "human:ada")).await.unwrap();
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    agent.fork("main", "few").await.unwrap();
+    agent.edit("few", &says(words("a few", "lots"), "agent:claude")).await.unwrap();
+    let call = async |method: &str, p: &str, body: Option<Value>| {
+        let (s, v) = common::api(&svc.url, &agent_token, method, p, body).await;
+        assert_eq!(s, 200, "{v}");
+        v
+    };
+    call("POST", "/v1/requests", Some(json!({ "source": "few", "title": "Say a few" }))).await;
+    let link = call("POST", "/v1/link", Some(json!({ "kind": "merge", "n": 1 }))).await;
+    let k = link["url"].as_str().unwrap().split("#k=").nth(1).unwrap().to_string();
+
+    let open = post(&svc.url, "/ui/review-merge/1", &k, json!({})).await.unwrap();
+    ada.edit("main", &says(words("some", "plenty"), "human:ada")).await.unwrap();
+    let e = post(&svc.url, "/ui/approve-merge/1", &k, json!({ "assertion": morgan.assert(&open["request"]) })).await.unwrap_err();
+    assert_eq!(e, "the request changed while the page was open; reload it");
+    let open = post(&svc.url, "/ui/review-merge/1", &k, json!({})).await.unwrap();
+    let screen = open["screen"].as_str().unwrap();
+    assert!(screen.contains("~ many  (main changed it too, and both changes are kept)") && screen.contains("plenty"), "{screen}");
+    post(&svc.url, "/ui/approve-merge/1", &k, json!({ "assertion": morgan.assert(&open["request"]) })).await.unwrap();
+
+    // Approved as it is now, and not once main says something else there again.
+    assert_eq!(call("GET", "/v1/requests/1", None).await["mergeable"], true);
+    ada.edit("main", &says(words("some", "many"), "human:ada")).await.unwrap();
+    let v = call("GET", "/v1/requests/1", None).await;
+    assert_eq!((&v["mergeable"], &v["approval"]["covered"], &v["approval"]["unseen"]), (&json!(false), &json!(false), &json!(["many"])), "{v}");
+    let list = call("GET", "/v1/requests?approvals=1", None).await;
+    assert_eq!(list["requests"][0]["approval"], v["approval"]);
+    let open = post(&svc.url, "/ui/review-merge/1", &k, json!({})).await.unwrap();
+    post(&svc.url, "/ui/approve-merge/1", &k, json!({ "assertion": morgan.assert(&open["request"]) })).await.unwrap();
+    let merged = call("POST", "/v1/requests/1/merge", None).await;
+    assert_eq!(merged["request"]["merged"]["approvedBy"], json!(["human:morgan"]));
+    let main = ada.get_ns(&ada.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let many = ada.view(&main, "many").await.unwrap();
+    assert!(many.contains("\"a few\"") && many.contains("\"many\""), "{many}");
+    svc.close().await;
+}

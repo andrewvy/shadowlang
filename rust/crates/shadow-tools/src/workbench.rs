@@ -16,7 +16,7 @@ use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
 use shadow_core::error::Pos;
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::short_hash;
-use shadow_lang::lexer::{T, Tok, lex};
+use shadow_lang::lexer::{T, fingerprint, lex};
 use shadow_lang::lint::LintConfig;
 use shadow_lang::parser::parse_program;
 use shadow_lang::surface::Decl;
@@ -280,16 +280,6 @@ pub async fn render_with_docs(cb: &mut Codebase, ns: &NsMap, map: &shadow_codeba
         Some((d, m)) if ns.get(name).map(String::as_str) == Some(hash) => shadow_docs::with_docs(&text, &d, &m),
         _ => text,
     })
-}
-
-/// Token-level fingerprint: ignores whitespace, comments and formatting, so also the comma at the
-/// end of a list that takes several lines.
-pub fn fingerprint(text: &str) -> String {
-    let Ok(toks) = lex(text) else { return text.split_whitespace().collect::<Vec<_>>().join(" ") };
-    let is = |t: Option<&Tok>, those: &[&str]| t.is_some_and(|t| t.t == T::Sym && those.contains(&&*t.v));
-    let counts = |(i, t): (usize, &Tok)| !(is(Some(t), &[","]) && is(toks.get(i + 1), &[")", "]", "}"]));
-    let said = toks.iter().enumerate().filter(|(i, t)| counts((*i, t)));
-    said.map(|(_, t)| format!("{:?}:{}:{}", t.t, t.v, t.num)).collect::<Vec<_>>().join(" ")
 }
 
 // ---------- rendering ----------

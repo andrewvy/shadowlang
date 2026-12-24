@@ -10,12 +10,12 @@ pub(crate) use list::{of_these, waiting};
 pub(crate) use which::{newest, to_approve, which};
 
 use crate::flags::no_verb;
-use crate::format::brought;
+use crate::format::{brought, kept};
 use crate::term::look;
 use crate::workspace::{R, Workspace, err, err_help};
 use crate::{Args, approve, approve_command, branchcli, hubaccount, out, switch, to_v};
 use serde_json::{Value, json};
-use shadow_codebase::DocMap;
+use shadow_codebase::{DocMap, Held};
 use shadow_core::error::Help;
 use shadow_deploy::brings::titles;
 use shadow_deploy::comments::{self, About, Comment, is_id};
@@ -167,6 +167,10 @@ async fn merge(ws: &mut Workspace, a: &Args, words: &[String], json: bool) -> R<
         Err(e) if e.code == "conflict" && !json => {
             let (to, trust) = (reader(ws, Some(n)), ws.envs.trust().await?);
             let v = requests::view(&mut ws.envs.cb, trust.as_deref(), n).await?;
+            // An older Hub leaves to people what a merge here would put together.
+            if v.held.is_empty() && v.todos.is_empty() {
+                return Err(e);
+            }
             let stands = requestview::standing(&mut ws.envs.cb, &v, &to).await?;
             eprintln!("{} can't merge yet\n\n{}", said("", &v.request).trim_start(), requestview::joined(stands));
             return Ok(1);
@@ -195,6 +199,7 @@ async fn merge(ws: &mut Workspace, a: &Args, words: &[String], json: bool) -> R<
                 *map = cb.get_doc_map(hash).await?;
             }
             lines.extend(brought(cb, &look, &ops, &docs_between(&maps[0], &maps[1]), &is).await?);
+            lines.extend(kept(&look, &serde_json::from_value::<Vec<Held>>(v["merge"]["both"].clone()).unwrap_or_default()));
         }
         None => lines.push(look.done(&said("Merged", &r))),
     }

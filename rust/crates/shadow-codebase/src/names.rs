@@ -571,6 +571,37 @@ impl Names for WrittenNames<'_, '_> {
     }
 }
 
+/// The names a definition is printed with that is no namespace's: what it `calls` the hashes it
+/// refers to. What it has no name for prints as a hash, which can't be saved again.
+struct CalledNames<'a, 'n> {
+    calls: &'a HashMap<String, Called>,
+    others: WrittenNames<'a, 'n>,
+}
+
+impl CalledNames<'_, '_> {
+    fn called(&self, h: &str) -> Option<String> {
+        Some(self.calls.get(h)?.nth(0)?.to_string())
+    }
+}
+
+impl Names for CalledNames<'_, '_> {
+    fn term(&self, h: &str) -> Option<String> {
+        self.called(h)
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        if typedef_name(h).is_some() { self.others.type_(h) } else { self.called(h) }
+    }
+    fn table(&self, made: &str) -> Option<String> {
+        self.others.table(made)
+    }
+    fn declared(&self, h: &str) -> Option<Arc<TypeDef>> {
+        self.others.declared(h)
+    }
+    fn reader(&self) -> Option<&dyn NameCtx> {
+        self.others.reader()
+    }
+}
+
 /// The hash a reference in code stored as `own` stands for (a member of its own cycle is
 /// written by position).
 pub fn hash_in(own: &str, e: &Expr) -> Option<String> {
@@ -727,12 +758,25 @@ impl Codebase {
         (is_for.split_once('|') == Some(("Attributes", h.as_str())) && of_impl(&*self.term(&ns[&beside])?).is_some()).then_some(beside)
     }
 
+    /// [`Codebase::print`] for a version of `name` that `ns` may not have, where it `calls` the
+    /// hashes it refers to so. Tables, and who may look inside a type, are as `ns` has them.
+    pub(crate) fn print_called(&self, naming: &Naming, name: &str, hash: &str, calls: &HashMap<String, Called>) -> Option<String> {
+        let names = CalledNames { calls, others: naming.of(self, "") };
+        Some(print_def(name, &self.def_called(naming.ns, name, hash, &|h, i| calls.get(h)?.nth(i))?, hash, &names))
+    }
+
     /// A definition with each thing it refers to by the name it was written with.
     fn named_def(&self, naming: &Naming, name: &str, hash: &str) -> Option<Def> {
-        let d = self.try_def(hash)?;
         let of = Codebase::reads_as(naming, name, hash);
+        self.def_called(naming.ns, name, hash, &|h, i| naming.name(of, h, i))
+    }
+
+    /// The definition of `name` at `hash` with each thing it refers to by name: `called` says the
+    /// one it has for a hash when it refers to it for the `i`-th time.
+    fn def_called<'b>(&self, ns: &NsMap, name: &'b str, hash: &str, called: &dyn Fn(&str, usize) -> Option<&'b str>) -> Option<Def> {
+        let d = self.try_def(hash)?;
         let mut named = |h: &str, i: usize| {
-            let n = if h == hash { Some(name) } else { naming.name(of, h, i) };
+            let n = if h == hash { Some(name) } else { called(h, i) };
             Some(n.map_or_else(|| short_hash(h), str::to_string))
         };
         Some(match &*d {
@@ -742,8 +786,8 @@ impl Codebase {
                 Def::Table(TableDef { rules: rules_in(by_name(&rules, hash, &mut named)), ..TableDef::clone(t) }.into())
             }
             // Who may look inside is up to the namespace; for a library's type, to the library.
-            Def::Type(t) if t.opaque.is_some() && !self.sealed_types(naming.ns).contains_key(hash) => {
-                Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..TypeDef::clone(t) }.into())
+            Def::Type(t) if t.opaque.is_some() && !self.sealed_types(ns).contains_key(hash) => {
+                Def::Type(TypeDef { opaque: Some(ns.friends_of(t).to_vec()), ..TypeDef::clone(t) }.into())
             }
             other => other.clone(),
         })

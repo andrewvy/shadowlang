@@ -1644,7 +1644,7 @@ impl ProjectService {
             };
             if p.starts_with("/ui/review-merge/") {
                 let creds = trust.passkeys(&[]);
-                let payload = requests::approval_payload(&v.request, &v.changes);
+                let payload = requests::approval_payload(&v);
                 let challenge = self.issue(payload, NS_MERGE, json!({ "n": n }));
                 return Ok(Some(json_res(
                     200,
@@ -1661,10 +1661,10 @@ impl ProjectService {
                 }
             };
             self.issued.lock().unwrap().shift_remove(&ch);
-            // The request must still offer what the person saw, and bring nothing else.
+            // The request must still offer what the person saw, and its merge bring nothing else.
             if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str())
                 || v.request.state != "open"
-                || !requests::names_all(&payload, &v.changes)
+                || !requests::covers(&payload, &v.changes, &v.writes)
             {
                 return Err(err("stale", "the request changed while the page was open; reload it"));
             }

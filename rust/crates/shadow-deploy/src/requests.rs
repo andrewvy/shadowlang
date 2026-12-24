@@ -27,7 +27,9 @@
 //! an agent's changes only through a request that enough people approved with a passkey or
 //! security key: `mergeapprovals/<n>/<key>-<nonce>`, each a signed payload naming the exact
 //! changes offered (`approval_payload`). An approval carries over when only the target moved,
-//! and a new revision needs new ones (decisions 2, 3 and 6 of the design).
+//! and a new revision needs new ones (decisions 2, 3 and 6 of the design). So does code that the
+//! merge has to write itself since then, because both sides changed a definition (`Writes`):
+//! nobody has seen that.
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
@@ -43,12 +45,15 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::docs::LIBRARY;
-use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, PatchOp, Todo, readable};
+use shadow_codebase::{BranchPtr, Change, Codebase, DocMap, DocsOffer, EditResult, Held, NsMap, PatchOp, Preview, Todo, readable};
 use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::hash::sha256_hex;
 use shadow_core::text::{line, plain};
+use shadow_lang::lexer::fingerprint;
+use shadow_lang::typecheck::list as listed;
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub use crate::comments::{Comment, MAX_COMMENTS, MAX_TEXT, Verdict};
 pub use crate::compare::{Entry, NameChange, for_tests};
@@ -65,6 +70,8 @@ const MAX_ERROR: usize = 2_000;
 pub const MAX_NAMES: usize = 200;
 /// Failing tests named at most.
 const MAX_FAILING: usize = 50;
+/// How often a merge is looked at again because its target moved on meanwhile.
+const MERGE_TRIES: usize = 8;
 /// Longest title. A description is at most as long as a comment.
 pub const MAX_TITLE: usize = 200;
 
@@ -216,6 +223,12 @@ pub struct View {
     /// Names left out of `names` past MAX_NAMES.
     pub more_names: usize,
     pub held: Vec<Held>,
+    /// Names that the target changed as well since, and that have both changes after the merge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub both: Vec<Held>,
+    /// What the merge writes for these itself.
+    #[serde(skip)]
+    pub writes: Writes,
     pub todos: Vec<Todo>,
     pub comments: Vec<Comment>,
     /// Comments before the ones that are read.
@@ -277,6 +290,7 @@ impl View {
         self.changes.drain(..self.more_changes);
         self.more_held = self.held.len().saturating_sub(MAX_STUCK);
         self.held.truncate(MAX_STUCK);
+        self.both.truncate(MAX_STUCK);
         self.more_todos = self.todos.len().saturating_sub(MAX_STUCK);
         self.todos.truncate(MAX_STUCK);
         for t in &mut self.todos {
@@ -385,8 +399,24 @@ pub fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<C
 
 /// How long a merge approval stays good. It names the exact changes offered, so it carries
 /// over while only the target moves; a new revision needs a new one, and so does a request that
-/// brings more because its target went back.
+/// brings more because its target went back, or whose merge writes something else than it did.
 pub const APPROVAL_DAYS: i64 = 7;
+
+/// The definitions that a merge writes itself, because the request and its target both changed
+/// them ([`Preview::both`]): a hash of the source of each. That calls things by their names, so it
+/// stays the same while other code changes.
+pub type Writes = BTreeMap<String, String>;
+
+/// What the merge that this is a preview of writes itself.
+async fn writes(cb: &mut Codebase, p: &Preview) -> Result<Writes> {
+    if p.both.is_empty() {
+        return Ok(Writes::new());
+    }
+    cb.load_ns(&p.ns).await?;
+    let naming = cb.naming(&p.ns);
+    let says = |name: &str| sha256_hex(&fingerprint(&cb.source(&naming, name)));
+    Ok(p.both.iter().map(|h| (h.name.clone(), says(&h.name))).collect())
+}
 
 /// Where the target's rule stands for a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -400,6 +430,10 @@ pub struct ApprovalState {
     /// People whose approvals cover what the request offers now.
     pub approved_by: Vec<String>,
     pub covered: bool,
+    /// What the merge writes itself ([`Writes`]) that someone hasn't seen whose approval would
+    /// count otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen: Vec<String>,
     /// People the trust log lets approve.
     pub approvers: Vec<String>,
 }
@@ -415,8 +449,10 @@ pub fn evidence(r: &Request) -> String {
     shadow_core::hash_of(&of)
 }
 
-/// The payload a person signs (namespace NS_MERGE) to approve what a request offers now.
-pub fn approval_payload(r: &Request, incoming: &[Change]) -> Value {
+/// The payload a person signs (namespace NS_MERGE) to approve what a request offers now, as this
+/// shows it.
+pub fn approval_payload(v: &View) -> Value {
+    let (r, incoming) = (&v.request, &v.changes);
     let mut nonce = [0u8; 12];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
     let mut authors: Vec<&str> = r.authors(incoming).collect();
@@ -435,14 +471,28 @@ pub fn approval_payload(r: &Request, incoming: &[Change]) -> Value {
     if let Some(docs) = r.docs() {
         payload["docs"] = json!(docs);
     }
+    if !v.writes.is_empty() {
+        payload["writes"] = json!(v.writes);
+    }
     payload
 }
 
-/// Whether what a person signed (`approval_payload`) names all of these changes. A target that
-/// loses changes gets them back with a request made on top of them.
-pub fn names_all(payload: &Value, incoming: &[Change]) -> bool {
+/// Whether what a person signed (`approval_payload`) names all that a merge brings.
+pub fn covers(payload: &Value, incoming: &[Change], writes: &Writes) -> bool {
+    names_all(payload, incoming) && unseen(payload, writes).next().is_none()
+}
+
+/// Whether it names all of these changes. A target that loses changes gets them back with a
+/// request made on top of them.
+fn names_all(payload: &Value, incoming: &[Change]) -> bool {
     let named: HashSet<&str> = payload.get("changes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     incoming.iter().all(|c| named.contains(c.id.as_str()))
+}
+
+/// What the merge writes itself, other than it was when somebody signed this.
+fn unseen<'a>(payload: &'a Value, writes: &'a Writes) -> impl Iterator<Item = &'a String> {
+    let seen = |name: &str| payload.get("writes")?.get(name)?.as_str();
+    writes.iter().filter(move |(name, says)| seen(name) != Some(says)).map(|(name, _)| name)
 }
 
 pub fn approval_key(a: &Approval) -> String {
@@ -502,10 +552,10 @@ pub async fn approvals(store: &dyn ObjectStore, n: u64) -> Result<Vec<Approval>>
     Ok(out)
 }
 
-/// What the target's rule asks of a request bringing `incoming`, and whether the approvals
-/// given cover it. None when the target has no rule, or its rule doesn't apply. The approval of
-/// someone who asked for changes since doesn't count.
-pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], given: &[Approval], now: i64) -> Option<ApprovalState> {
+/// What the target's rule asks of a request bringing `incoming`, whose merge writes `writes`
+/// itself, and whether the approvals given cover it. None when the target has no rule, or its rule
+/// doesn't apply. The approval of someone who asked for changes since doesn't count.
+pub fn approval_state(trust: Option<&Trust>, r: &Request, (incoming, writes): (&[Change], &Writes), given: &[Approval], now: i64) -> Option<ApprovalState> {
     let trust = trust?;
     let rule: &BranchRule = trust.branch_rule(&r.target)?;
     if !rule.applies(r.authors(incoming)) {
@@ -513,6 +563,7 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
     }
     let ev = evidence(r);
     let mut approved_by: Vec<String> = vec![];
+    let mut before: Vec<(String, Vec<&String>)> = vec![];
     for a in given {
         let current = a.field("kind") == Some("merge")
             && a.payload.get("request").and_then(Value::as_u64) == Some(r.n)
@@ -525,7 +576,13 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
         }
         let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now));
         let Some(k) = c.key.filter(|k| c.ok && c.human && k.principal == a.principal) else { continue };
-        if !approved_by.contains(&k.principal) && !r.asks.iter().any(|x| x.by == k.principal) {
+        if r.asks.iter().any(|x| x.by == k.principal) {
+            continue;
+        }
+        let unseen: Vec<&String> = unseen(&a.payload, writes).collect();
+        if !unseen.is_empty() {
+            before.push((k.principal, unseen));
+        } else if !approved_by.contains(&k.principal) {
             approved_by.push(k.principal);
         }
     }
@@ -533,12 +590,15 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
     let not_initiator = rule.not_initiator == Some(true);
     let enough = approved_by.len() as i64 >= rule.min;
     let covered = enough && (!not_initiator || r.answered_for_by().iter().all(|who| approved_by.iter().any(|p| p != who)));
-    Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, approvers: trust.human_principals() })
+    let again = before.into_iter().filter(|(who, _)| !covered && !approved_by.contains(who));
+    let unseen: BTreeSet<&String> = again.flat_map(|(_, names)| names).collect();
+    let unseen = unseen.into_iter().cloned().collect();
+    Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, unseen, approvers: trust.human_principals() })
 }
 
 /// [`approval_state`] of each of these requests: None for those that aren't open. The branches
-/// may be large and the requests many, so no merge is tried, and approvals are read only where
-/// a rule asks for them.
+/// may be large and the requests many, so approvals are read only where a rule asks for them, and
+/// a merge is tried only where there are enough.
 pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests: &[Request]) -> Result<Vec<Option<ApprovalState>>> {
     let mut asked: Vec<(usize, Vec<Change>)> = vec![];
     for (i, r) in requests.iter().enumerate().filter(|(_, r)| r.state == "open") {
@@ -553,7 +613,14 @@ pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests:
     for some in asked.chunks(PARALLEL_READS) {
         let given = join_all(some.iter().map(|(i, _)| approvals(cb.store.as_ref(), requests[*i].n))).await;
         for ((i, incoming), given) in some.iter().zip(given) {
-            out[*i] = approval_state(trust, &requests[*i], incoming, &given?, now_ms());
+            let (r, given) = (&requests[*i], given?);
+            let state = |writes: &Writes| approval_state(trust, r, (incoming, writes), &given, now_ms());
+            out[*i] = state(&Writes::new());
+            let enough = out[*i].as_ref().is_some_and(|a| a.covered);
+            let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
+            if enough && let Some(p) = readable(cb.preview(&r.target, heads).await)? {
+                out[*i] = state(&writes(cb, &p).await?);
+            }
         }
     }
     Ok(out)
@@ -998,7 +1065,7 @@ pub async fn comment(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Comm
 }
 
 /// Why a merge of what the preview shows wouldn't go through.
-async fn blocked(cb: &mut Codebase, r: &Request, p: &shadow_codebase::Preview) -> Result<Option<String>> {
+async fn blocked(cb: &mut Codebase, r: &Request, p: &Preview) -> Result<Option<String>> {
     if let Some(h) = p.held.first() {
         let settle = match cb.held_library(h).await? {
             Some(what) => format!("settle it on {}: {what}", r.source),
@@ -1007,6 +1074,22 @@ async fn blocked(cb: &mut Codebase, r: &Request, p: &shadow_codebase::Preview) -
         return Ok(Some(format!("{} is changed two ways; `shadow merge {} {}`, then {settle}", h.name, r.target, r.source)));
     }
     Ok(p.todos.first().map(|t| format!("{} would no longer check: {}", t.name, t.error)))
+}
+
+/// Whether what the preview shows may merge, and the people whose approvals let it.
+async fn may_merge(cb: &mut Codebase, trust: Option<&Trust>, r: &Request, p: &Preview, given: &[Approval]) -> Result<Vec<String>> {
+    let n = r.n;
+    if let Some(why) = blocked(cb, r, p).await? {
+        return Err(err("conflict", format!("request #{n} can't merge yet: {why}")));
+    }
+    let state = approval_state(trust, r, (&p.changes, &writes(cb, p).await?), given, now_ms());
+    if let Some(a) = state.as_ref().filter(|a| !a.covered) {
+        let detail = json!({ "request": n, "needs": { "min": a.needed, "notInitiator": a.not_initiator }, "approvedBy": a.approved_by });
+        let detail = detail.as_object().cloned().unwrap_or_default();
+        let text = format!("request #{n} can't merge yet: {}", waiting_for(r, a));
+        return Err(Box::new(ShadowError::new("pending", text, None, detail, DiagParts::default())));
+    }
+    Ok(state.map(|a| a.approved_by).unwrap_or_default())
 }
 
 /// Merge what the request's last revision offers into its target. With a trust log, the
@@ -1019,28 +1102,41 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
         return Err(err("pending", format!("request #{n} can't merge yet: {why}")));
     }
     let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-    let p = cb.preview(&r.target, &heads).await?;
-    if let Some(why) = blocked(cb, &r, &p).await? {
-        return Err(err("conflict", format!("request #{n} can't merge yet: {why}")));
-    }
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
-    let state = approval_state(trust, &r, &p.changes, &given, now_ms());
-    if let Some(a) = state.as_ref().filter(|a| !a.covered) {
-        let detail = json!({ "request": n, "needs": { "min": a.needed, "notInitiator": a.not_initiator }, "approvedBy": a.approved_by });
-        let detail = detail.as_object().cloned().unwrap_or_default();
-        let text = format!("request #{n} can't merge yet: {}", waiting_for(&r, a));
-        return Err(Box::new(ShadowError::new("pending", text, None, detail, DiagParts::default())));
-    }
-    let approved_by = state.map(|a| a.approved_by).unwrap_or_default();
-    let changes: Vec<String> = p.changes.iter().map(|c| c.id.clone()).collect();
-    let (res, base, result, patch, docs) = if changes.is_empty() && r.docs().is_none() {
+    let intent = merged_as(n, &r.title);
+    for _ in 0..MERGE_TRIES {
+        let p = cb.preview(&r.target, &heads).await?;
+        let approved_by = may_merge(cb, trust, &r, &p, &given).await?;
         // Already there (merged some other way): mark it merged.
-        (None, p.base.clone(), p.base.clone(), None, None)
-    } else {
-        let (e, docs) = cb.merge_offered([&r.source, &r.target], &heads, r.docs(), who, &merged_as(n, &r.title)).await?;
-        let (b, res, pa) = (e.base.clone(), e.result.clone(), e.patch.clone());
-        let docs = (!e.docs.is_empty()).then_some(docs);
-        (Some(e), b, res, pa, docs)
+        if p.changes.is_empty() && r.docs().is_none() {
+            return merged(cb, n, who, &p, approved_by, None).await;
+        }
+        // Where the target has moved on, what the merge does there now is looked at first.
+        if let Some(did) = cb.merge_offered([&r.source, &r.target], &heads, r.docs(), (who, &intent), &p).await? {
+            return merged(cb, n, who, &p, approved_by, Some(did)).await;
+        }
+    }
+    Err(err("contention", format!("branch '{}' is too contended; try again", r.target)))
+}
+
+/// Note that a request is merged, and how: what the merge did, and the target's doc maps before
+/// and after, unless all was there already.
+async fn merged(
+    cb: &Codebase,
+    n: u64,
+    who: &str,
+    p: &Preview,
+    approved_by: Vec<String>,
+    did: Option<(EditResult, [String; 2])>,
+) -> Result<(Request, Option<EditResult>)> {
+    let changes: Vec<String> = p.changes.iter().map(|c| c.id.clone()).collect();
+    let (res, base, result, patch, docs) = match did {
+        None => (None, p.base.clone(), p.base.clone(), None, None),
+        Some((e, docs)) => {
+            let docs = (!e.docs.is_empty()).then_some(docs);
+            let (base, result, patch) = (e.base.clone(), e.result.clone(), e.patch.clone());
+            (Some(e), base, result, patch, docs)
+        }
     };
     let who = who.to_string();
     let req = update(cb.store.as_ref(), n, &move |r: &mut Request| {
@@ -1165,6 +1261,7 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
             };
             let note = match (&n.renamed_from, n.derived) {
                 (Some(f), _) => format!("  (renamed from {f})"),
+                _ if v.writes.contains_key(&n.name) => format!("  ({} changed it too, and both changes are kept)", v.request.target),
                 (None, true) => "  (follows)".into(),
                 _ => String::new(),
             };
@@ -1202,9 +1299,22 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
         let only = a.approved_by.first().map_or(r.answered_for_by()[0], String::as_str);
         return format!("{} needs an approval from someone other than {only}", r.target);
     }
+    if !a.unseen.is_empty() {
+        let (who, so_far) =
+            if a.needed == 1 { ("a person has".into(), String::new()) } else { (format!("{} people have", a.needed), format!(" ({have} so far)")) };
+        let what = format!("{} changed {} too since it was approved", r.target, a_few(&a.unseen));
+        return format!("{what}, and {who} to approve what the merge makes of both{so_far}");
+    }
     let what = if a.when == "always" { "every change" } else { "an agent's changes" };
     let approval = if a.needed == 1 { "a person's approval".to_string() } else { format!("the approval of {} people ({have} so far)", a.needed) };
     format!("{} takes {what} with {approval}", r.target)
+}
+
+/// "ago, home and 3 more".
+fn a_few(names: &[String]) -> String {
+    let more = if names.len() > 3 { names.len() - 2 } else { 0 };
+    let shown = names[..names.len() - more].iter().map(|n| line(n));
+    listed(&shown.chain((more > 0).then(|| format!("{more} more"))).collect::<Vec<_>>())
 }
 
 /// Everything a request's page shows, with the first MAX_NAMES names' whole sources.
@@ -1301,6 +1411,8 @@ async fn compared_with(
         names: vec![],
         more_names: 0,
         held: vec![],
+        both: vec![],
+        writes: Writes::new(),
         todos: vec![],
         comments,
         more_comments,
@@ -1371,11 +1483,12 @@ async fn compared_with(
     // Nobody has approved what isn't opened yet.
     let given = if trust.is_some() && v.request.n > 0 { approvals(cb.store.as_ref(), v.request.n).await? } else { vec![] };
     let open = v.request.state == "open";
-    v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
+    v.writes = writes(cb, &p).await?;
+    v.approval = if open { approval_state(trust, &v.request, (&p.changes, &v.writes), &given, now_ms()) } else { None };
     v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
-    (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
+    (v.changes, v.held, v.both, v.todos) = (p.changes, p.held, p.both, p.todos);
     lay_out(&mut v, Some(&diff));
     Ok((v, Some(diff)))
 }

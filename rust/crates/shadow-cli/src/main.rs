@@ -1745,7 +1745,7 @@ async fn approve_command(ws: &mut Workspace, a: &Args, words: &[String], json: b
             let v = requests::view(&mut ws.envs.cb, Some(&trust), n).await?;
             show(&requests::review_text(&v));
             let signer = signer?;
-            let payload = requests::approval_payload(&v.request, &v.changes);
+            let payload = requests::approval_payload(&v);
             let sig = signer.sign(&shadow_deploy::signed_bytes(&payload), shadow_deploy::NS_MERGE)?;
             let ap = shadow_deploy::records::Approval { principal: signer.principal().to_string(), payload, sig: sig.to_value() };
             requests::submit_approval(ws.envs.cb.store.as_ref(), &trust, &ap).await?;

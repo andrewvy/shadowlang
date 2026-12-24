@@ -22,9 +22,18 @@ pub fn among<'a>(e: &Entry, said: &'a [Comment]) -> Vec<&'a Comment> {
     said.iter().filter(|c| c.name.is_some() && [Some(&e.name), e.renamed_from.as_ref()].contains(&c.name.as_ref())).collect()
 }
 
-/// Its line, its code, and what people said about it. `target`: the branch that a merge request
-/// goes to, if that changed it too.
-pub fn definition(to: &Reader, e: &Entry, said: &[&Comment], target: Option<&str>) -> Vec<String> {
+/// The branch that a merge request goes to changed a name too.
+#[derive(Clone, Copy)]
+pub enum Too<'a> {
+    /// The merge keeps both changes.
+    Kept(&'a str),
+    /// Somebody has to say what it should be.
+    Apart(&'a str),
+}
+
+/// Its line, its code, and what people said about it. `target`: what the branch did to it that a
+/// merge request goes to.
+pub fn definition(to: &Reader, e: &Entry, said: &[&Comment], target: Option<Too>) -> Vec<String> {
     let (sign, name) = (sign(e), named(e));
     let mut parts: Vec<(Paint, String)> = vec![sign, (Look::usual, " ".into()), (Look::bold, name), (Look::usual, "  ".into())];
     parts.extend(words(e, target));
@@ -32,8 +41,8 @@ pub fn definition(to: &Reader, e: &Entry, said: &[&Comment], target: Option<&str
     [to.look.flow(0, &parts), code(&to.look, e, said, &to.view(&text::line(&e.name)))].concat()
 }
 
-/// A line for each of many names. `target`: as for one, for those that it changed too.
-pub fn outline<'a>(look: &Look, names: &[Entry], target: impl Fn(&Entry) -> Option<&'a str>) -> Vec<String> {
+/// A line for each of many names. `target`: as for one.
+pub fn outline<'a>(look: &Look, names: &[Entry], target: impl Fn(&Entry) -> Option<Too<'a>>) -> Vec<String> {
     const WIDEST: usize = 48;
     let wide = names.iter().map(|e| width(&named(e))).max().unwrap_or(0).min(WIDEST);
     let line = |e: &Entry| {
@@ -68,7 +77,7 @@ fn named(e: &Entry) -> String {
 
 /// What happened to it: how much of it is other than it was, what it does now that it didn't, and
 /// which tests reach it.
-fn words(e: &Entry, target: Option<&str>) -> Vec<(Paint, String)> {
+fn words(e: &Entry, target: Option<Too>) -> Vec<(Paint, String)> {
     let (usual, dim): (Paint, Paint) = (Look::usual, Look::dim);
     let mut out: Vec<(Paint, String)> = vec![];
     if e.for_tests {
@@ -99,8 +108,10 @@ fn words(e: &Entry, target: Option<&str>) -> Vec<(Paint, String)> {
         },
     }
     let mut say = |paint: Paint, what: String| out.extend([(dim, ", ".into()), (paint, text::line(&what))]);
-    if let Some(branch) = target {
-        say(Look::red, format!("{branch} changed it too"));
+    match target {
+        Some(Too::Kept(branch)) => say(usual, format!("{branch} changed it too, and both changes are kept")),
+        Some(Too::Apart(branch)) => say(Look::red, format!("{branch} changed it too")),
+        None => {}
     }
     if e.before.is_some() && !e.effects_added.is_empty() {
         say(usual, format!("now uses {}", e.effects_added.join(", ")));

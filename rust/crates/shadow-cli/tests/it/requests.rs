@@ -266,6 +266,55 @@ Next:
     assert_eq!(ok(w, &["run", "bye", "Ada", "--on", "main"]), "See you, Ada, take care!\n");
 }
 
+/// Both sides changed a definition, each another spot of it: the merge keeps both changes.
+#[test]
+fn a_merge_keeps_both_changes_to_a_definition() {
+    let app = "fn ago(minutes: Int): Text {\n  if minutes < 60 { \"${minutes} minutes ago\" } else { \"yesterday\" }\n}\n";
+    let dir = project(&[("app.shd", app)]);
+    let w = dir.path();
+    offer(w, "shorter", &app.replace(" minutes ago", " min ago"), "Shorter times");
+    ok(w, &["switch", "main"]);
+    write(w, "app.shd", &app.replace("yesterday", "a day ago"));
+    ok(w, &["save", "--intent", "It may be longer ago"]);
+    ok(w, &["switch", "shorter"]);
+
+    let shown = ok(w, &["request", "show"]);
+    let diff = "
+~ ago  +1 -1, main changed it too, and both changes are kept, no test reaches it
+       1  fn ago(minutes: Int): Text {
+  -    2    if minutes < 60 { \"${minutes} minutes ago\" } else { \"a day ago\" }
+  +    2    if minutes < 60 { \"${minutes} min ago\" } else { \"a day ago\" }
+       3  }
+
+✓ It checks with main as it is now. There are no tests
+
+Next: shadow request merge
+";
+    assert!(shown.ends_with(diff), "{shown}");
+
+    let said = ok(w, &["merge", "main"]);
+    assert!(said.starts_with("✓ shorter is now ") && said.ends_with("\n  ~ ago\n  ✓ kept both changes to ago\n\nNext: shadow pull\n"), "{said}");
+    let of: Vec<String> = ok(w, &["changes"]).lines().filter(|l| !l.starts_with(' ')).map(|l| l[10..].split("  ").next().unwrap().to_string()).collect();
+    assert_eq!(of[..3], ["Keep both changes to ago", "It may be longer ago", "Shorter times"]);
+    ok(w, &["pull"]);
+    assert!(read(w, "app.shd").contains(" min ago\" } else { \"a day ago\" }"));
+    ok(w, &["request", "revise"]);
+    ok(w, &["request", "merge"]);
+    assert_eq!(ok(w, &["run", "ago", "99", "--on", "main"]), "a day ago\n");
+
+    // Merging the request does it as well.
+    ok(w, &["switch", "main"]);
+    ok(w, &["pull"]);
+    let app = read(w, "app.shd");
+    offer(w, "older", &app.replace("a day ago", "long ago"), "Say long ago");
+    ok(w, &["switch", "main"]);
+    write(w, "app.shd", &app.replace(" min ago", " min"));
+    ok(w, &["save", "--intent", "Only the minutes"]);
+    let said = ok(w, &["request", "merge", "older"]);
+    assert!(said.starts_with("✓ Merged #2  Say long ago\n  main is now ") && said.contains("\n  ~ ago\n  ✓ kept both changes to ago\n"), "{said}");
+    assert_eq!([ok(w, &["run", "ago", "5"]), ok(w, &["run", "ago", "99"])], ["5 min\n", "long ago\n"]);
+}
+
 /// The other way round the change that came first stays the branch's own until it is settled, and
 /// that is what the file has.
 #[test]
