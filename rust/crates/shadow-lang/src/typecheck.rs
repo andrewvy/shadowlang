@@ -189,7 +189,8 @@ pub struct CheckResult {
     /// Names in patterns that are constructors but for their capital letters.
     pub misnamed: Vec<Misnamed>,
     /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
-    /// writes JSON, `Eq` where it compares) and the type. `def` says nothing of these.
+    /// writes JSON, `Eq` where it compares, `Respond` where a route answers with the type) and the
+    /// type. `def` says nothing of these.
     pub plain: Vec<Plain>,
     /// For an impl: how sensitive what its methods give out is.
     pub gives: shadow_core::ast::Label,
@@ -203,6 +204,13 @@ pub struct CheckResult {
 /// differ on that. What a trait of your own is for, only you know.
 pub fn has_to_agree(trait_: &str) -> bool {
     matches!(trait_, "Encode" | "Decode" | "Attributes") || values_depend_on(trait_)
+}
+
+/// Whether code goes by an impl of the trait that was written after it, as it goes by the later
+/// versions of all that it names. `Show` says how a value looks to people: code goes on showing it
+/// as it did.
+pub fn counts_later(trait_: &str) -> bool {
+    trait_ != "Show"
 }
 
 /// A `Patch` is written as what it sets, not as the variant it is: only its type says so.
@@ -4908,7 +4916,7 @@ impl<'e> Checker<'e> {
                 (Type::Request, _) => empty(),
                 (_, Some((h, a))) => {
                     let want = Want { via: format!("{h}<{}>", self.show(&a)), ..w.clone() };
-                    if h == "Body" { self.dict_for("Decode", &a, &want)? } else { self.form_dict(&a, &want)? }
+                    self.dict_for(if h == "Body" { "Decode" } else { "Form" }, &a, &want)?
                 }
                 _ => match self.impl_of("Extract", p, w)? {
                     Some(d) => d,
@@ -4979,7 +4987,10 @@ impl<'e> Checker<'e> {
         let mut found: [Option<Expr>; 3] = [None, None, None];
         let place = |role: &str| ["value", "ok", "err"].iter().position(|r| *r == role).unwrap_or_default();
         for (role, t, own) in answers_own(&ret) {
-            found[place(role)] = self.impl_of("Respond", own, w)?.map(|d| respond_dict(t, d));
+            match self.impl_of("Respond", own, w)? {
+                Some(d) => found[place(role)] = Some(respond_dict(t, d)),
+                None => self.plain.push(("Respond", own.clone(), w.at.as_deref().map(NodeSpan::span))),
+            }
         }
         if let Some((role, json)) = answers_json(&ret)
             && let at = place(role)

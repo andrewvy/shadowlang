@@ -253,6 +253,46 @@ fn routes(): Router { Router.routes([Route.get(\"/\", handler)]) }";
     follows(types, ("Encode.Point", own), code, &moved, &stays, again).await;
 }
 
+/// A test goes through the routes that code has, and a promoted version through those with the impls
+/// that are there by then.
+#[tokio::test]
+async fn code_that_names_a_handler_follows_what_answers_and_fills_it() {
+    let types = "type Point = { x: Int, y: Int }\ntype Path = { at: Point }\ntype Ask = { n: Int }\ntype Caller = { name: Text }";
+    let own = "impl Respond<Point> { fn respond(p: Point): Response { Response.text(200, Int.toText(p.x)) } }";
+    let code = "fn one(_req: Request): Point { Point { x: 1, y: 2 } }
+fn maybe(req: Request): Option<Point> { Some(one(req)) }
+fn tried(req: Request): Result<Text, Point> { Err(one(req)) }
+fn held(req: Request): Path { Path { at: one(req) } }
+fn listed(req: Request): List<Point> { [one(req)] }
+fn atOne(): Router { Router.routes([Route.get(\"/\", one)]) }
+fn atMaybe(): Route { Route.get(\"/\", maybe) }
+fn atTried(): Router { Router.fallback(Router.routes([]), tried) }
+fn atHeld(): Route { Route.get(\"/\", held) }
+fn atListed(): Route { Route.get(\"/\", listed) }
+fn all(): Router { Router.merge(atOne(), atTried()) }";
+    let moved = ["atOne", "atMaybe", "atTried", "all"];
+    let stays = ["one", "maybe", "tried", "held", "listed", "atHeld", "atListed"];
+    follows(types, ("Respond.Point", own), code, &moved, &stays, "fn atMaybe(): Route { Route.get(\"/\", maybe) }").await;
+
+    let own = "impl Form<Ask> { fn fromForm(_j: Json): Result<Ask, Text> { Ok(Ask { n: 7 }) } }";
+    let code = "fn asked(q: Query<Ask>): Int { q.value.n }
+fn sent(f: FormBody<Ask>): Int { f.value.n }
+fn body(b: Body<Ask>): Int { b.value.n }
+fn read(req: Request): Result<Ask, HttpError> { Request.decodeQuery(req) }
+fn atAsked(): Route { Route.get(\"/\", asked) }
+fn atSent(): Route { Route.post(\"/\", sent) }
+fn atBody(): Route { Route.post(\"/\", body) }";
+    let again = "fn atAsked(): Route { Route.get(\"/\", asked) }";
+    follows(types, ("Form.Ask", own), code, &["read", "atAsked", "atSent"], &["asked", "sent", "body", "atBody"], again).await;
+
+    let own = "impl Extract<Caller> { fn extract(req: Request): Result<Caller, HttpError> { Ok(Caller { name: Request.path(req) }) } }";
+    let code = "fn mine(c: Caller): Text { c.name }
+fn guard(req: Request): Result<Caller, HttpError> { Ok(Caller { name: Request.path(req) }) }
+fn atMine(): Route<Caller> { Route.get(\"/\", mine) }
+fn guarded(): Route { Route.with(guard, Router.routes([atMine()])) }";
+    follows(types, ("Extract.Caller", own), code, &["atMine", "guarded"], &["mine", "guard"], "fn atMine(): Route<Caller> { Route.get(\"/\", mine) }").await;
+}
+
 #[tokio::test]
 async fn what_can_no_longer_be_compared_leaves_its_code_as_a_todo() {
     let types = "type Key = { of: Int }

@@ -1,7 +1,7 @@
 //! What the handlers of a version's routes take, and how their values are answered: one set of
 //! rules, for the routes of a router and for a `--route`.
 
-use shadow_codebase::{Codebase, Env, EnvBase, NsMap, NsNames};
+use shadow_codebase::{Codebase, Env, EnvBase, LeftBehind, NsMap, NsNames};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
@@ -9,6 +9,7 @@ use shadow_lang::core::{answers_json, answers_own, plain_encode, respond_dict};
 use shadow_lang::labels;
 use shadow_lang::print::{Names, print_type};
 use shadow_runtime::http::return_problem;
+use std::cell::OnceCell;
 use std::result::Result;
 
 /// An impl of a trait for a type of the program.
@@ -39,6 +40,8 @@ pub(crate) struct Handlers<'a, 'e> {
     base: &'a EnvBase,
     env: &'a Env<'e>,
     names: NsNames<'a>,
+    /// Worked out once a route asks for it.
+    left: OnceCell<LeftBehind>,
 }
 
 pub(crate) fn ref_to(h: &str) -> Expr {
@@ -70,7 +73,7 @@ fn said(e: &ShadowError) -> String {
 
 impl<'a, 'e> Handlers<'a, 'e> {
     pub fn new(cb: &'a Codebase, ns: &'a NsMap, base: &'a EnvBase, env: &'a Env<'e>) -> Handlers<'a, 'e> {
-        Handlers { cb, ns, base, env, names: cb.names(ns) }
+        Handlers { cb, ns, base, env, names: cb.names(ns), left: OnceCell::new() }
     }
 
     /// The impl of `trait_` that code gets for a `t`, by the checker's rules.
@@ -79,6 +82,15 @@ impl<'a, 'e> Handlers<'a, 'e> {
         let d = self.cb.try_def(&h)?;
         let bounded = d.as_term()?.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
         Some(Impl { h, name, bounded })
+    }
+
+    /// That the program's impl of `trait_` for `t`, or for a type inside it, is still for an earlier
+    /// version of that, if it is. `has`: the dictionary that a route has without it. No route
+    /// quietly goes by that in its place, as no code does.
+    fn left_behind(&self, trait_: &str, t: &Type, has: Option<&Expr>) -> Option<String> {
+        let left = self.left.get_or_init(|| self.cb.left_behind(self.ns));
+        let name = self.cb.passed_over(left, trait_, t, has)?;
+        Some(format!("`{name}` is still for an earlier version of its type; change it, or delete it with `shadow delete {name}`"))
     }
 
     pub fn name(&self, h: &str) -> String {
@@ -114,8 +126,11 @@ impl<'a, 'e> Handlers<'a, 'e> {
     pub fn answered(&self, route: &str, at: &str, h: &str, ret: &Type) -> Result<Answered, Vec<String>> {
         let mut problems: Vec<String> = self.answers_secrets("handler", h).map(|m| format!("{at}: {m}")).into_iter().collect();
         let mut out = Answered::default();
+        let unanswered = |why: String| format!("{at}: what the handler {} returns can't be answered: {why}", self.name(h));
         for (role, t, own) in answers_own(ret) {
-            let Some(i) = self.own_impl("Respond", own) else { continue };
+            let i = self.own_impl("Respond", own);
+            problems.extend(self.left_behind("Respond", own, i.as_ref().map(|i| ref_to(&i.h)).as_ref()).map(unanswered));
+            let Some(i) = i else { continue };
             if i.bounded {
                 problems.push(format!(
                     "{route} answers through {}, which has trait bounds of its own; a route has no dictionaries to give it, so write an impl for the concrete type",
@@ -129,9 +144,13 @@ impl<'a, 'e> Handlers<'a, 'e> {
         problems.extend(return_problem(route, ret, has("err"), &|t| self.show(t)));
         if let Some((role, t)) = answers_json(ret).filter(|(role, _)| !has(role)) {
             match self.cb.dictionary(self.ns, self.base, "Encode", t, &self.name(h)) {
-                Ok(d) if plain_encode(&d).is_none() => out.through.insert(0, (role, d)),
-                Ok(_) => {}
-                Err(e) => problems.push(format!("{at}: what the handler {} returns can't be answered: {}", self.name(h), said(&e))),
+                Ok(d) => {
+                    problems.extend(self.left_behind("Encode", t, Some(&d)).map(unanswered));
+                    if plain_encode(&d).is_none() {
+                        out.through.insert(0, (role, d));
+                    }
+                }
+                Err(e) => problems.push(unanswered(said(&e))),
             }
         }
         if problems.is_empty() { Ok(out) } else { Err(problems) }
@@ -141,7 +160,7 @@ impl<'a, 'e> Handlers<'a, 'e> {
     /// what they read, for the evidence. The first parameter is the guard's value when a guard is
     /// in front of the handler (`guard`: what it passes on); the others are `Body<T>` (the JSON
     /// body, through `Decode`), `Query<T>`, `Path<T>`, `FormBody<T>` (through `Form`), `Request`, or
-    /// a type with an `impl Extract`. `Path<T>` must name only the route's own parameters.
+    /// a type with an `impl Extract`. The fields of `Path<T>` must be the route's own parameters.
     pub fn extractors(&self, key: &str, params: &[Type], guard: Option<&Type>) -> Result<(Vec<Expr>, Vec<String>), String> {
         let show = |t: &Type| self.show(t);
         let mut out = vec![];
@@ -158,6 +177,11 @@ impl<'a, 'e> Handlers<'a, 'e> {
             }
             let wrapped = shadow_runtime::router::wrapper(p);
             let own = if wrapped.is_none() { self.own_impl("Extract", p) } else { None };
+            if wrapped.is_none()
+                && let Some(why) = self.left_behind("Extract", p, own.as_ref().map(|i| ref_to(&i.h)).as_ref())
+            {
+                return Err(format!("takes {}: {why}", show(p)));
+            }
             let inner = match p {
                 Type::Named { args: Some(a), .. } if wrapped.is_some() => a[0].clone(),
                 _ => Type::Unit,
@@ -170,8 +194,14 @@ impl<'a, 'e> Handlers<'a, 'e> {
                 (_, Some(w), _) => {
                     let trait_ = if w == "Body" { "Decode" } else { "Form" };
                     let d = self.cb.dictionary(self.ns, self.base, trait_, &inner, &format!("{w}<{}>", show(&inner)));
-                    out.push(d.map_err(|e| format!("reads {}: {}", show(p), said(&e)))?);
-                    if w == "Path" {
+                    let d = d.map_err(|e| format!("reads {}: {}", show(p), said(&e)))?;
+                    if let Some(why) = self.left_behind(trait_, &inner, Some(&d)) {
+                        return Err(format!("reads {}: {why}", show(p)));
+                    }
+                    // An impl of its own reads what it wants, and not always the fields.
+                    let by_fields = matches!(d.k, ExprKind::Derive { .. });
+                    out.push(d);
+                    if w == "Path" && by_fields {
                         let have = pattern_params(key);
                         let fields: Vec<String> = match &inner {
                             Type::Named { h, .. } => match self.cb.try_def(h).as_deref() {

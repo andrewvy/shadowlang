@@ -128,6 +128,56 @@ async fn a_route_that_answers_plain_data_stays_at_its_handler() {
     );
 }
 
+/// A type moves on, and its impls can't follow. A route says so, whether an environment names its
+/// handler or a router does: it never does without them quietly.
+#[tokio::test]
+async fn no_route_does_without_an_impl_that_was_left_behind() {
+    let src = "type User = { name: Text, key: Text }
+type Team = { users: List<User> }
+type Seen = { name: Text, key: Text }
+type Ask = { name: Text, key: Text }
+type New = { name: Text, key: Text }
+type Caller = { name: Text, key: Text }
+impl Encode<User> { fn encode(u: User): Text { u.name } }
+impl Respond<Seen> { fn respond(s: Seen): Response { Response.text(200, s.name) } }
+impl Form<Ask> { fn fromForm(_j: Json): Result<Ask, Text> { Ok(Ask { name: \"\", key: \"\" }) } }
+impl Decode<New> { fn decode(_j: Json): Result<New, Text> { Ok(New { name: \"\", key: \"\" }) } }
+impl Extract<Caller> { fn extract(_req: Request): Result<Caller, HttpError> { Ok(Caller { name: \"\", key: \"\" }) } }
+fn team(_req: Request): Team { Team { users: [] } }
+fn seen(_req: Request): Option<Seen> { None }
+fn ask(q: Query<Ask>): Text { q.value.key }
+fn new(b: Body<New>): Text { b.value.key }
+fn caller(c: Caller): Text { c.key }
+fn fine(_req: Request): Text { \"\" }";
+    let routes = [("GET /team", "team"), ("GET /seen", "seen"), ("GET /ask", "ask"), ("POST /new", "new"), ("GET /caller", "caller"), ("GET /fine", "fine")];
+    let (mut envs, h) = env_with(src, &routes).await;
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let edit = |source: String| shadow_codebase::EditRequest { source: Some(source), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let types: String = ["User", "Seen", "Ask", "New", "Caller"].iter().map(|t| format!("type {t} = {{ nick: Text, key: Text }}\n")).collect();
+    let r = envs.cb.edit("main", &edit(types)).await.unwrap();
+    let left: Vec<&str> = r.todos.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(left, ["Decode.New", "Encode.User", "Extract.Caller", "Form.Ask", "Respond.Seen"]);
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
+    let behind = |name: &str| format!("`{name}` is still for an earlier version of its type; change it, or delete it with `shadow delete {name}`");
+    for part in [
+        format!("GET /team: what the handler team returns can't be answered: {}", behind("Encode.User")),
+        format!("GET /seen: what the handler seen returns can't be answered: {}", behind("Respond.Seen")),
+        format!("GET /ask: the handler ask reads Query<Ask>: {}", behind("Form.Ask")),
+        format!("POST /new: the handler new reads Body<New>: {}", behind("Decode.New")),
+        format!("GET /caller: the handler caller takes Caller: {}", behind("Extract.Caller")),
+    ] {
+        assert!(e.contains(&part), "wants {part}\ngot {e}");
+    }
+    assert!(!e.contains("GET /fine"), "{e}");
+    // Without the impls, the types are written and read by their structure. A caller has none.
+    let deletes = left.iter().filter(|n| **n != "Extract.Caller").map(|n| n.to_string()).collect();
+    let source = "impl Extract<Caller> { fn extract(_req: Request): Result<Caller, HttpError> { Ok(Caller { nick: \"\", key: \"\" }) } }";
+    envs.cb.edit("main", &shadow_codebase::EditRequest { deletes, ..edit(source.into()) }).await.unwrap();
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_route_whose_answer_has_no_json_is_refused() {
     let src = "opaque type Token = { raw: Text } for tok

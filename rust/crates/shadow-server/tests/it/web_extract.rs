@@ -98,6 +98,56 @@ async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
     srv.stop().await;
 }
 
+const OWN_FORMS: &str = r#"
+type Range = { from: Int, to: Int }
+impl Form<Range> {
+  fn fromForm(j: Json): Result<Range, Text> {
+    match Option.andThen(Json.get(j, "days"), Json.text) { Some("week") => Ok(Range { from: 1, to: 7 }), _ => Err("days is `week`") }
+  }
+}
+type Id = Id(Int)
+impl Form<Id> { fn fromForm(j: Json): Result<Id, Text> { Ok(Id(List.length(Json.keys(j)))) } }
+
+fn app.shown(r: Range): Text { Int.toText(r.from) ++ "-" ++ Int.toText(r.to) }
+fn app.asked(q: Query<Range>): Text { "query " ++ app.shown(q.value) }
+fn app.at(at: Path<Range>): Text { "path " ++ app.shown(at.value) }
+fn app.sent(f: FormBody<Range>): Text { "form " ++ app.shown(f.value) }
+fn app.many(q: Query<Id>): Int { match q.value { Id(n) => n } }
+fn app.router(): Router {
+  Router.routes([Route.get("/asked", app.asked), Route.get("/at/:days", app.at), Route.post("/sent", app.sent), Route.get("/many", app.many)])
+}
+
+test app.readsThemInTests {
+  let form = fn(req) => Request.withHeader(req, "content-type", "application/x-www-form-urlencoded");
+  let answer = fn(method, path, sent) => Response.body(Router.handle(app.router(), form(Request.new(method, path, sent))));
+  answer("GET", "/asked?days=week", "") == "query 1-7" && answer("GET", "/at/week", "") == "path 1-7"
+    && answer("POST", "/sent", "days=week") == "form 1-7" && answer("GET", "/many?a=1&b=2", "") == "2"
+    && Text.contains(answer("GET", "/asked?from=1&to=7", ""), "days is `week`")
+}
+"#;
+
+/// What a type's own `impl Form` says of a query, a path and a form holds for an app's tests as it
+/// does for its server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_types_own_form_reads_queries_paths_and_forms() {
+    let (srv, _dir) = web::serve_app_granting(OWN_FORMS, &[("ROUTER", "app.router"), ("GET /by-itself", "app.asked")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    for (path, wants) in [
+        ("/asked?days=week", (200, json!("query 1-7"))),
+        ("/by-itself?days=week", (200, json!("query 1-7"))),
+        ("/at/week", (200, json!("path 1-7"))),
+        ("/many?a=1&b=2", (200, json!(2))),
+        ("/asked?from=1&to=7", (400, err("bad_request", "query: days is `week`"))),
+        ("/at/month", (400, err("bad_request", "path: days is `week`"))),
+    ] {
+        assert_eq!(parts(c.get(format!("{base}{path}")).send().await.unwrap()).await, wants, "{path}");
+    }
+    let r = c.post(format!("{base}/sent")).header("content-type", "application/x-www-form-urlencoded").body("days=week").send().await.unwrap();
+    assert_eq!(parts(r).await, (200, json!("form 1-7")));
+    srv.stop().await;
+}
+
 const DEFAULTS: &str = r#"
 type Level = Low | High
 type Money = { cents: Int }

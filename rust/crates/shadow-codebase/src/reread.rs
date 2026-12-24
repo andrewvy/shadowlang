@@ -20,7 +20,7 @@ use shadow_core::hash::{current_version, hash_of, split_hash, utf16_cmp};
 use shadow_core::short_hash;
 use shadow_lang::core::is_builtin_typedef;
 use shadow_lang::lint::{GROUPS, Level, LintConfig};
-use shadow_lang::typecheck::has_to_agree;
+use shadow_lang::typecheck::counts_later;
 use shadow_lang::{is_name, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -358,9 +358,9 @@ impl Codebase {
         }
         for (of, versions) in &versions {
             let used = versions.iter().find(|(_, h)| uses.contains(*h)).map(|(_, h)| *h);
-            // All code has to agree on some impls, so code that doesn't go by one of those says so
-            // by not being what its text gives.
-            if used.is_none() && of.split_once('|').is_none_or(|(trait_, _)| has_to_agree(trait_)) {
+            // All code goes by the impls of most traits, so code that doesn't go by one of those says
+            // so by not being what its text gives.
+            if used.is_none() && of.split_once('|').is_none_or(|(trait_, _)| counts_later(trait_)) {
                 continue;
             }
             out.extend(versions.iter().filter(|(_, h)| Some(*h) != used).map(|(n, _)| *n));
