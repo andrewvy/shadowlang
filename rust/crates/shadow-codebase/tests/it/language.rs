@@ -1077,6 +1077,51 @@ async fn a_trait_is_told_from_the_value_that_it_is_for() {
     assert_eq!(edit(&mut cb, "fn shown(x: Show<Int>): Text { x.show(1) }").await, Ok(false));
 }
 
+/// What stands at the place of an error in `src`, with its code and message.
+fn placed(src: &str, e: &serde_json::Value) -> String {
+    let at = |p: &serde_json::Value| (p["line"].as_u64().unwrap() as usize, p["col"].as_u64().unwrap() as usize);
+    let ((line, from), (_, to)) = (at(&e["span"]["start"]), at(&e["span"]["end"]));
+    let line: Vec<char> = src.lines().nth(line - 1).unwrap().chars().collect();
+    format!("{} {} [{}]", e["id"].as_str().unwrap(), e["message"].as_str().unwrap(), line[from - 1..to - 1].iter().collect::<String>())
+}
+
+#[tokio::test]
+async fn a_type_is_not_in_an_effect_of_its_own_functions() {
+    let mut cb = codebase().await;
+    // Until it was refused, `Loop` was the version before in there, so each edit made a new one.
+    assert_eq!(edit(&mut cb, "type Loop = { run: fn() -> Int }\ntype Step = Stop").await, Ok(false));
+    for (src, says) in [
+        ("type Loop = { run: fn() -> Int / {Fail<Loop>} }", "S0310 `Loop` can't name itself in an effect [Loop]"),
+        ("type Step = Stop | Go(fn(Int) -> Option<Step> / {Db, Fail<List<Step>>})", "S0310 `Step` can't name itself in an effect [Step]"),
+        ("type New<a> = {\n  next: fn(a) -> Int / {Clock, Fail<New<a>>}\n}", "S0310 `New` can't name itself in an effect [New<a>]"),
+    ] {
+        assert_eq!(placed(src, &refused(&mut cb, src).await), says);
+    }
+    // Beside the effect it is what it always is.
+    let src = "type Loop = { run: fn(Loop) -> Option<Loop> / {Fail<Text>} }";
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert_eq!(edit(&mut cb, src).await, Ok(true));
+}
+
+#[tokio::test]
+async fn only_a_type_is_the_type_of_something() {
+    let mut cb = codebase().await;
+    let declared = "signal picked: List<Int>\norigin Api = \"https://api.example.com\"\ntrait Area<a> { fn area(x: a): Int }\n";
+    assert_eq!(edit(&mut cb, declared).await, Ok(false));
+    for (src, says, help) in [
+        ("fn f(x: picked): Int { 1 }", "S0202 `picked` is a signal, not a type [picked]", "the type of `picked` is `Signal<List<Int>>`"),
+        ("type T = { a: Int, b: Option<picked> }", "S0202 `picked` is a signal, not a type [picked]", "the type of `picked` is `Signal<List<Int>>`"),
+        ("fn f(): Api { Api }", "S0202 `Api` is an origin, not a type [Api]", "the type of `Api` is `Origin`"),
+        ("fn f(x: Area): Int { 1 }", "S0202 `Area` is a trait, not a type [Area]", "take a type parameter, as in `fn f<a: Area>(x: a)`"),
+        ("fn f(xs: List<Show>): Int { 1 }", "S0202 `Show` is a trait, not a type [Show]", "take a type parameter, as in `fn f<a: Show>(x: a)`"),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert_eq!(placed(src, &e), says);
+        assert!(e["help"][0]["message"].as_str().unwrap().contains(help), "{e}");
+    }
+    assert_eq!(edit(&mut cb, "fn f(): Origin { Api }\nfn g(): Signal<List<Int>> { picked }\nfn h(x: Area<Int>): Int { x.area(1) }").await, Ok(false));
+}
+
 #[tokio::test]
 async fn text_interpolation_checks_and_prints_back_as_written() {
     let mut cb = codebase().await;

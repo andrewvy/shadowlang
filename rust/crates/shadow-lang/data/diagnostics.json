@@ -124,7 +124,7 @@
    "S0202",
    {
     "title": "unknown type",
-    "text": "No type with this name exists on the branch. Built-in types are `Int`, `Text`, `Bool`, `Unit`, `List<T>` and `Option<T>`. Declare others with `type`:\n\n    type Note = { id: Text, body: Text }",
+    "text": "No type with this name exists on the branch. Built-in types are `Int`, `Text`, `Bool`, `Unit`, `List<T>` and `Option<T>`. Declare others with `type`:\n\n    type Note = { id: Text, body: Text }\n\nA signal, an origin and an asset are values, of the types `Signal<Int>`, `Origin` and `Asset`. A trait is what a type can have: `fn f<a: Show>(x: a)` takes a value of any type that has a `Show`.",
     "next": "use a suggested type, or declare it in the same patch"
    }
   ],
@@ -236,8 +236,8 @@
    "S0310",
    {
     "title": "mutually recursive types",
-    "text": "Types that refer to each other are not supported yet. A type may refer to itself.",
-    "next": "merge the types into one variant type"
+    "text": "Types that refer to each other are not supported yet. A type may refer to itself, but not in an effect of its own functions:\n\n    type Step = { next: fn() -> Option<Step> / {Fail<Step>} }      // the second one\n    type Step = { next: fn() -> Option<Step> / {Fail<Problem>} }",
+    "next": "merge the types into one variant type, or give the effect a type of its own"
    }
   ],
   [

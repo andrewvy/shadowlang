@@ -12,8 +12,7 @@ use crate::core::{
     local_eff, normalize_origin, option_ctor, rules_as_term, subst_params, table_of, tables, typedef_key, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
-use crate::parser::parse_type;
-use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
+use crate::surface::{Decl, LitV, SEffect, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
 use crate::typecheck::each_set;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{
@@ -493,11 +492,11 @@ pub fn check_constructors(d: &Decl, was: Option<&TypeDef>, ctx: &dyn NameCtx) ->
 /// `param` types by position, and lowercase names in effect sets become effect parameters.
 pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[String]) -> RResult<Type> {
     let (name, args, pos) = match st {
-        SType::Fn { params: ps, ret, effects, pos, .. } => {
+        SType::Fn { params: ps, ret, effects, .. } => {
             return Ok(Type::Fn {
                 params: ps.iter().map(|p| resolve_type(p, ctx, self_ty, params)).collect::<RResult<_>>()?,
                 ret: Box::new(resolve_type(ret, ctx, self_ty, params)?),
-                eff: resolve_effects(effects, params, *pos, Some(st), None, Some(ctx))?,
+                eff: resolve_effects(effects, params, self_ty, ctx)?,
             });
         }
         SType::Effects { pos, .. } => return Err(effects_not_type(st, *pos)),
@@ -542,7 +541,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     // `effects`: which of the type's parameters stand for effects.
     let resolve_args = |effects: &[bool]| {
         let one = |(i, a): (usize, &SType)| match (a, effects.get(i)) {
-            (SType::Effects { effects, pos, .. }, Some(true)) => Ok(Type::of_effects(resolve_effects(effects, params, *pos, Some(a), None, Some(ctx))?)),
+            (SType::Effects { effects, .. }, Some(true)) => Ok(Type::of_effects(resolve_effects(effects, params, self_ty, ctx)?)),
             (_, Some(true)) => Err(type_not_effects(a, name, params)),
             _ => resolve_type(a, ctx, self_ty, params),
         };
@@ -610,6 +609,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
             return Ok(table_of(all.pop().unwrap_or(Type::Unit), row, eff));
         }
         let td = builtin_typedef(h).cloned().or_else(|| ctx.type_def(h));
+        if let Some(e) = td.as_ref().and_then(|td| unknown::not_a_type(ctx, name, td, args.is_empty(), st_span(st))) {
+            return Err(e);
+        }
         let effects = td.as_ref().map_or_else(|| vec![false; ctx.type_arity(h).unwrap_or(0)], |td| effect_params(td));
         let named = td.as_ref().and_then(|td| td.params.clone()).unwrap_or_default();
         arity_of(effects.len(), &named)?;
@@ -666,7 +668,7 @@ fn type_not_effects(st: &SType, name: &str, params: &[String]) -> Box<ShadowErro
 pub(crate) const ONE_TYPE_EACH: &str = "an effect set names each effect once, so that a handler knows the type of what it is given";
 
 /// Type arguments for a local effect, checked against its arity.
-fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &[String], pos: Pos, optional: bool) -> RResult<Option<Vec<Type>>> {
+fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &[String], at: Span, optional: bool) -> RResult<Option<Vec<Type>>> {
     let n = effect_def_of(ctx, h).map_or(0, |t| t.params.as_ref().map_or(0, Vec::len));
     if optional && args.is_empty() {
         return Ok(None);
@@ -674,8 +676,8 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
     if args.len() != n {
         return Err(rerr(
             format!("effect `{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()),
-            pos,
-            DiagParts::default().id("S0302").label(if n > 0 {
+            at.start,
+            DiagParts::default().id("S0302").span(at).label(if n > 0 {
                 format!("write `{name}<{}>`", vec!["T"; n].join(", "))
             } else {
                 "no type arguments here".into()
@@ -686,123 +688,146 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
     Ok(Some(args.iter().map(|a| resolve_type(a, ctx, None, params)).collect::<RResult<_>>()?))
 }
 
+/// Where a type is named in `t`.
+fn names_type<'t>(t: &'t SType, name: &str) -> Option<&'t SType> {
+    let in_set = |effects: &'t [SEffect]| effects.iter().flat_map(|e| &e.args).find_map(|a| names_type(a, name));
+    match t {
+        SType::Name { name: n, .. } if n == name => Some(t),
+        SType::Name { args, .. } => args.iter().find_map(|a| names_type(a, name)),
+        SType::Fn { params, ret, effects, .. } => params.iter().chain([&**ret]).find_map(|a| names_type(a, name)).or_else(|| in_set(effects)),
+        SType::Effects { effects, .. } => in_set(effects),
+    }
+}
+
 /// Effect names as written: granted effects stay names, lowercase names are effect
-/// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms. `set` is where
-/// the set is written, when it is a definition's own.
-fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&SType>, set: Option<Span>, ctx: Option<&dyn NameCtx>) -> RResult<Vec<String>> {
-    let pos = set.map_or(pos, |s| s.start);
+/// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms.
+/// `within`: the type that is being declared, if they are written in one.
+fn resolve_effects(effects: &[SEffect], params: &[String], within: SelfTy, ctx: &dyn NameCtx) -> RResult<Vec<String>> {
     let mut out = Vec::new();
     // The local effects so far: their type's hash, their atom, and how they are written.
     let mut local: Vec<(String, String, &str)> = Vec::new();
     for e in effects {
-        if let Some((base, arg)) = indexed(e)
+        let (text, at) = (e.text.as_str(), e.at);
+        if let Some((base, arg)) = indexed(text)
             && is_effect_name(base)
         {
-            out.push(indexed_effect(base, arg, pos, set.or(at.map(st_span)), ctx)?);
+            out.push(indexed_effect(base, arg, e, ctx)?);
             continue;
         }
-        let local_named = ctx.is_some_and(|c| crate::core::effect_info(e).is_none() && !is_effect_parameter(e) && effect_key_of(c, e).is_some());
-        if e.contains('<') || local_named {
-            let st = parse_type(e)?;
-            let SType::Name { name, args, .. } = &st else { unreachable!("effect parses as a name") };
-            let h = ctx.and_then(|c| effect_key_of(c, name));
-            let (Some(c), Some(h)) = (ctx, h) else {
+        let local_named = effect_info(text).is_none() && !is_effect_parameter(text) && effect_key_of(ctx, text).is_some();
+        if text.contains('<') || local_named {
+            let name = e.name();
+            let Some(h) = effect_key_of(ctx, name) else {
                 return Err(err(
                     "resolve",
                     format!("unknown effect `{name}`"),
-                    Some(pos),
+                    Some(at.start),
                     detail(&[("name", json!(name))]),
-                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
+                    DiagParts::default()
                         .id("S0402")
+                        .span(at)
                         .label("not a local effect")
                         .note("only local effects (declared with `effect Name<a> { ... }`, or the builtin `Fail<e>`) take type arguments")
-                        .help(ctx.map(|c| similar_effect(name, &effects_in(c))).unwrap_or_default()),
+                        .help(similar_effect(e, ctx)),
                 ));
             };
-            let a = effect_args(c, &h, name, args, params, pos, false)?;
+            if let Some((own, _)) = within
+                && let Some(named) = e.args.iter().find_map(|a| names_type(a, own))
+            {
+                return Err(rerr(
+                    format!("`{own}` can't name itself in an effect"),
+                    named.pos(),
+                    DiagParts::default()
+                        .id("S0310")
+                        .span(st_span(named))
+                        .label(format!("this is inside `{own}`"))
+                        .help(vec![Help::msg(format!("declare a type for what `{name}` is given here"))]),
+                ));
+            }
+            let a = effect_args(ctx, &h, name, &e.args, params, at, false)?;
             let atom = local_eff(&h, a.as_deref());
             if let Some((_, _, first)) = local.iter().find(|(o, was, _)| *o == h && *was != atom) {
                 return Err(rerr(
-                    format!("`{first}` and `{e}` in one effect set"),
-                    pos,
-                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
+                    format!("`{first}` and `{text}` in one effect set"),
+                    at.start,
+                    DiagParts::default()
                         .id("S0333")
+                        .span(at)
                         .label(format!("this names `{name}` twice"))
                         .note(ONE_TYPE_EACH)
                         .help(vec![Help::msg("use one type for both, such as a variant with a constructor for each")]),
                 ));
             }
-            local.push((h, atom.clone(), e));
+            local.push((h, atom.clone(), text));
             out.push(atom);
             continue;
         }
-        if is_effect_parameter(e) {
-            let Some(i) = params.iter().position(|p| p == e) else {
+        if is_effect_parameter(text) {
+            let Some(i) = params.iter().position(|p| p == text) else {
+                let capital = effects_in(ctx).into_iter().find(|k| k.eq_ignore_ascii_case(text));
+                let fix = |k: String| Help::fix(format!("the effect is `{k}`, with a capital letter"), vec![Edit { span: at, text: k }], Applicability::Maybe);
                 return Err(err(
                     "resolve",
-                    format!("unknown effect parameter `{e}`"),
-                    Some(pos),
-                    detail(&[("name", json!(e))]),
-                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
+                    format!("unknown effect parameter `{text}`"),
+                    Some(at.start),
+                    detail(&[("name", json!(text))]),
+                    DiagParts::default()
                         .id("S0311")
+                        .span(at)
                         .label("not declared")
                         .note("lowercase names in an effect set are effect parameters; declare them after the function name, as in `fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e}`")
-                        .help(ctx.and_then(|c| effects_in(c).into_iter().find(|k| k.eq_ignore_ascii_case(e))).map(|k| Help::msg(format!("the effect is `{k}`, with a capital letter"))).into_iter().collect()),
+                        .help(capital.map(fix).into_iter().collect()),
                 ));
             };
             out.push(eff_param(i));
             continue;
         }
-        // A definition's own set is looked at as the definition is checked.
-        if let Some(c) = ctx.filter(|_| set.is_none() && effect_info(e).is_none()) {
-            return Err(unknown_effect(e, pos, at, c));
+        if effect_info(text).is_none() {
+            return Err(unknown_effect(e, ctx));
         }
-        out.push(e.clone());
+        out.push(text.to_string());
     }
     let mut out = dedup_keep_order(out);
     sort_effects(&mut out);
     Ok(out)
 }
 
-/// The names of the language's effects: those that an environment grants, and all.
-pub(crate) fn effect_names() -> (Vec<String>, Vec<String>) {
-    let granted: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
-    let local = tables().typedefs.iter().filter(|(_, t)| t.effect).map(|(n, _)| n.clone());
-    let all = granted.iter().cloned().chain(local).collect();
-    (granted, all)
+/// The names of the effects that an environment grants.
+pub(crate) fn effect_names() -> Vec<String> {
+    tables().effects.iter().map(|(n, _)| n.clone()).collect()
 }
 
 /// The names of all effects that code here can use.
 fn effects_in(ctx: &dyn NameCtx) -> Vec<String> {
-    let mut known = effect_names().1;
-    known.extend(ctx.all_names().into_iter().filter(|n| effect_key_of(ctx, n).is_some()));
-    known
+    let local = tables().typedefs.iter().filter(|(_, t)| t.effect).map(|(n, _)| n.clone());
+    let declared = ctx.all_names().into_iter().filter(|n| effect_key_of(ctx, n).is_some());
+    effect_names().into_iter().chain(local).chain(declared).collect()
 }
 
-fn similar_effect(name: &str, known: &[String]) -> Vec<Help> {
-    suggest(name, known).first().map(|s| Help::msg(format!("an effect with a similar name exists: `{s}`"))).into_iter().collect()
+fn similar_effect(e: &SEffect, ctx: &dyn NameCtx) -> Vec<Help> {
+    let fix = |s: String| Help::fix(format!("an effect with a similar name exists: `{s}`"), vec![Edit { span: e.name_at, text: s }], Applicability::Maybe);
+    suggest(e.name(), &effects_in(ctx)).into_iter().next().map(fix).into_iter().collect()
 }
 
-/// A type names an effect that there is none of.
-fn unknown_effect(name: &str, pos: Pos, at: Option<&SType>, ctx: &dyn NameCtx) -> Box<ShadowError> {
-    let granted = effect_names().0;
+fn unknown_effect(e: &SEffect, ctx: &dyn NameCtx) -> Box<ShadowError> {
     err(
         "resolve",
-        format!("unknown effect `{name}`"),
-        Some(pos),
-        detail(&[("name", json!(name))]),
-        DiagParts { span: at.map(st_span), ..Default::default() }
+        format!("unknown effect `{}`", e.text),
+        Some(e.at.start),
+        detail(&[("name", json!(e.text))]),
+        DiagParts::default()
             .id("S0402")
+            .span(e.at)
             .label("not an effect")
-            .note(format!("effects are {}, and those declared with `effect`", tick_list(&granted)))
-            .help(similar_effect(name, &effects_in(ctx))),
+            .note(format!("effects are {}, and those declared with `effect`", tick_list(effect_names())))
+            .help(similar_effect(e, ctx)),
     )
 }
 
 /// A granted effect narrowed to one target: `Db<links>` names a table, `Http<stripe>` an origin.
-fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option<&dyn NameCtx>) -> RResult<String> {
+fn indexed_effect(base: &str, arg: &str, e: &SEffect, ctx: &dyn NameCtx) -> RResult<String> {
     let fail = |msg: String, label: &str, notes: Vec<String>| -> Box<ShadowError> {
-        rerr(msg, pos, DiagParts { span: at, ..Default::default() }.id("S0405").label(label).notes(notes))
+        rerr(msg, e.at.start, DiagParts::default().id("S0405").span(e.at).label(label).notes(notes))
     };
     if base == "Db" {
         let ok = arg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -810,16 +835,18 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
         if !ok {
             return Err(fail(format!("`Db<{arg}>` does not name a table"), "write `Db<tableName>`", vec![]));
         }
-        let Some(ctx) = ctx else { return Ok(format!("Db<{arg}>")) };
         let Some(made) = ctx.table(arg) else {
             let tables: Vec<(String, String)> = ctx.all_names().into_iter().filter_map(|n| Some((ctx.table(&n)?, n))).collect();
-            let help = match tables.iter().find(|(made, _)| made == arg) {
-                Some((_, now)) => Some(format!("the table that was made as `{arg}` is called `{now}` now: write `Db<{now}>`")),
-                None => suggest(arg, &tables.into_iter().map(|(_, n)| n).collect::<Vec<_>>()).first().map(|n| format!("did you mean `Db<{n}>`?")),
+            let (message, name) = match tables.iter().find(|(made, _)| made == arg) {
+                Some((_, now)) => (format!("the table that was made as `{arg}` is called `{now}` now: write `Db<{now}>`"), Some(now.clone())),
+                None => {
+                    let near = suggest(arg, &tables.into_iter().map(|(_, n)| n).collect::<Vec<_>>()).into_iter().next();
+                    (near.as_ref().map(|n| format!("did you mean `Db<{n}>`?")).unwrap_or_default(), near)
+                }
             };
-            let mut e = fail(format!("`Db<{arg}>` names no table"), &format!("`{arg}` is not a table"), vec![]);
-            e.help = help.map(Help::msg).into_iter().collect();
-            return Err(e);
+            let mut none = fail(format!("`Db<{arg}>` names no table"), &format!("`{arg}` is not a table"), vec![]);
+            none.help = name.map(|n| Help::fix(message, vec![Edit { span: e.at, text: format!("Db<{n}>") }], Applicability::Maybe)).into_iter().collect();
+            return Err(none);
         };
         return Ok(format!("Db<{made}>"));
     }
@@ -828,19 +855,15 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
         return Ok(format!("{base}<{arg}>"));
     }
     if base == "Http" || base == "Net" {
-        let h = if arg.starts_with('"') { None } else { ctx.and_then(|c| c.type_(arg)) };
-        let ok = match (&h, ctx) {
-            (Some(h), Some(c)) => c.type_def(h).is_some_and(|t| t.origin.is_some()),
-            _ => false,
-        };
-        if !ok {
+        let origin = if arg.starts_with('"') { None } else { ctx.type_(arg) };
+        let Some(h) = origin.filter(|h| ctx.type_def(h).is_some_and(|t| t.origin.is_some())) else {
             return Err(fail(
                 format!("`{arg}` is not an origin declaration"),
                 "declare it with `origin name = \"https://...\"` and write `Http<name>`, or write `Http<public>` for any public address",
                 vec![],
             ));
-        }
-        return Ok(format!("{base}<{}>", h.unwrap()));
+        };
+        return Ok(format!("{base}<{h}>"));
     }
     Err(fail(
         format!("`{base}` cannot be narrowed to one target"),
@@ -868,52 +891,32 @@ fn names_in_args(t: &SType, out: &mut HashSet<String>) {
 }
 
 /// Which declared parameters are effect parameters: those written inside an effect set. Bounds become trait keys.
-fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Option<&dyn NameCtx>) -> RResult<Vec<TParam>> {
+fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[SEffect], ctx: Option<&dyn NameCtx>) -> RResult<Vec<TParam>> {
     let mut eff_names: HashSet<String> = HashSet::new();
     let mut type_names: HashSet<String> = HashSet::new();
-    fn add_eff(e: &str, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) -> RResult<()> {
+    fn add_eff(e: &SEffect, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) {
+        if !e.text.contains('<') {
+            eff_names.insert(e.text.clone());
         // A local effect's type arguments are types: `Fail<e>` uses `e` as a type.
-        if indexed(e).is_some() && is_effect_name(&e[..e.find('<').unwrap()]) {
-            return Ok(());
+        } else if indexed(&e.text).is_none() || !is_effect_name(e.name()) {
+            e.args.iter().for_each(|a| walk(a, eff_names, type_names));
         }
-        if e.contains('<') {
-            if let SType::Name { args, .. } = parse_type(e)? {
-                for a in &args {
-                    walk(a, eff_names, type_names)?;
-                }
-            }
-            return Ok(());
-        }
-        eff_names.insert(e.to_string());
-        Ok(())
     }
-    fn walk(t: &SType, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) -> RResult<()> {
+    fn walk(t: &SType, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) {
         match t {
             SType::Fn { params, ret, effects, .. } => {
-                for e in effects {
-                    add_eff(e, eff_names, type_names)?;
-                }
-                for p in params {
-                    walk(p, eff_names, type_names)?;
-                }
-                walk(ret, eff_names, type_names)
+                effects.iter().for_each(|e| add_eff(e, eff_names, type_names));
+                params.iter().chain([&**ret]).for_each(|t| walk(t, eff_names, type_names));
             }
             SType::Name { name, args, .. } => {
                 type_names.insert(name.clone());
-                for a in args {
-                    walk(a, eff_names, type_names)?;
-                }
-                Ok(())
+                args.iter().for_each(|a| walk(a, eff_names, type_names));
             }
-            SType::Effects { effects, .. } => effects.iter().try_for_each(|e| add_eff(e, eff_names, type_names)),
+            SType::Effects { effects, .. } => effects.iter().for_each(|e| add_eff(e, eff_names, type_names)),
         }
     }
-    for t in types {
-        walk(t, &mut eff_names, &mut type_names)?;
-    }
-    for e in effects {
-        add_eff(e, &mut eff_names, &mut type_names)?;
-    }
+    types.iter().for_each(|t| walk(t, &mut eff_names, &mut type_names));
+    effects.iter().for_each(|e| add_eff(e, &mut eff_names, &mut type_names));
     // Those written as a type's argument, where effects could have been meant.
     let mut arg_names: HashSet<String> = HashSet::new();
     types.iter().for_each(|t| names_in_args(t, &mut arg_names));
@@ -1219,17 +1222,21 @@ fn opaque_of(o: &Option<Vec<String>>) -> Option<Vec<String>> {
 /// The function type of a trait's method as written.
 fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RResult<Type> {
     for e in &m.effects {
-        if is_effect_parameter(e) {
+        if is_effect_parameter(&e.text) {
             return Err(rerr(
                 "trait methods cannot be generic in their effects",
-                m.pos,
-                DiagParts::default().id("S0311").label(format!("`{e}` is not allowed here")).note("name the effects the method may perform, as in `/ {Db}`"),
+                e.at.start,
+                DiagParts::default()
+                    .id("S0311")
+                    .span(e.at)
+                    .label(format!("`{}` is not allowed here", e.text))
+                    .note("name the effects the method may perform, as in `/ {Db}`"),
             ));
         }
     }
     let params = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, tnames)).collect::<RResult<Vec<_>>>()?;
     let ret = resolve_declared(&m.ret, ctx, tnames)?;
-    let eff = resolve_effects(&m.effects, tnames, m.pos, None, None, Some(ctx))?;
+    let eff = resolve_effects(&m.effects, tnames, None, ctx)?;
     Ok(Type::Fn { params, ret: Box::new(ret), eff })
 }
 
@@ -1341,15 +1348,21 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
                 vec![],
             ));
         }
-        let mut extra: Vec<&String> = vec![];
+        let mut extra: Vec<&SEffect> = vec![];
         for e in &m.effects {
-            let is = resolve_effects(std::slice::from_ref(e), &tnames, m.pos, None, None, Some(ctx))?;
+            let is = resolve_effects(std::slice::from_ref(e), &tnames, None, ctx)?;
             if is.iter().any(|x| !want_eff.contains(x)) {
                 extra.push(e);
             }
         }
-        if !extra.is_empty() {
-            return Err(fail(format!("`{trait_}.{}` may not perform {}", m.name, tick_list(&extra)), m.pos, "the trait's signature does not allow it", vec![]));
+        if let Some(first) = extra.first() {
+            let names: Vec<&String> = extra.iter().map(|e| &e.text).collect();
+            return Err(fail(
+                format!("`{trait_}.{}` may not perform {}", m.name, tick_list(&names)),
+                first.at.start,
+                "the trait's signature does not allow it",
+                vec![],
+            ));
         }
         m.params.iter().map(|p| &p.ty).chain([&m.ret]).try_for_each(|t| no_label(t, NoLabel::Impl))?;
         let ps = m
@@ -1620,7 +1633,7 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
             let scope: Vec<String> = sparams.iter().map(|p| p.name.clone()).collect();
             let body = r.expr(body, &scope)?;
             let ret = resolve_type(&ret_t, ctx, None, &tnames)?;
-            let eff = resolve_effects(effects, &tnames, *pos, None, *eff_span, Some(ctx))?;
+            let eff = resolve_effects(effects, &tnames, None, ctx)?;
             // Labels written in the signature. The checker adds what it finds (flows, sinks).
             let (mut labels, mut inside) = (TermLabels::default(), BTreeMap::new());
             let shown = |l: Label| (l != Label::Public).then_some(l);
@@ -2115,8 +2128,8 @@ impl<'a> Resolver<'a> {
         // A granted effect that can be undone may be wrapped: its clauses forward to the handler
         // outside, and the `handle` still performs the effect (see the checker).
         let wrap = effect_key_of(self.ctx, eff).is_none() && effect_info(eff).is_some();
+        let eff_span = Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff)));
         if wrap {
-            let eff_span = Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff)));
             if wrappable_ops(eff).is_empty() {
                 let undoable = effect_info(eff).is_some_and(|i| i.reversible);
                 return Err(rerr(
@@ -2148,7 +2161,10 @@ impl<'a> Resolver<'a> {
         let Some(h) = (if wrap { Some(eff.clone()) } else { effect_key_of(self.ctx, eff) }) else {
             let mut known: Vec<String> = self.ctx.all_names().into_iter().filter(|n| effect_key_of(self.ctx, n).is_some()).collect();
             known.push("Fail".into());
-            let s = suggest(eff, &known);
+            let near = suggest(eff, &known).into_iter().next();
+            let fix = |s: String| {
+                Help::fix(format!("a local effect with a similar name exists: `{s}`"), vec![Edit { span: eff_span, text: s }], Applicability::Maybe)
+            };
             return Err(err(
                 "resolve",
                 format!("`{eff}` is not a local effect"),
@@ -2156,17 +2172,17 @@ impl<'a> Resolver<'a> {
                 detail(&[("name", json!(eff))]),
                 DiagParts::default()
                     .id("S0330")
-                    .span(Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff))))
+                    .span(eff_span)
                     .label("expected an effect declared with `effect`")
                     .note("granted effects such as `Db` or `Net` are handled by the environment, never by the program")
-                    .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a local effect with a similar name exists: `{}`", s[0]))] }),
+                    .help(near.map(fix).into_iter().collect()),
             ));
         };
         let (args, ops): (Option<Vec<Type>>, Vec<(String, Type)>) = if wrap {
             (None, wrappable_ops(eff))
         } else {
             let td = effect_def_of(self.ctx, &h).expect("effect");
-            (effect_args(self.ctx, &h, eff, eff_args, &self.tnames.clone(), *eff_pos, true)?, td.record.clone().unwrap_or_default())
+            (effect_args(self.ctx, &h, eff, eff_args, &self.tnames.clone(), eff_span, true)?, td.record.clone().unwrap_or_default())
         };
         let state_names: Vec<String> = state.iter().map(|s| s.name.clone()).collect();
         let mut out: Vec<HandleClause> = Vec::new();

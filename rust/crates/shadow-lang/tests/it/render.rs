@@ -73,6 +73,17 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0202 says that a signal, an origin, an asset and a trait are no types, and S0310 that a type
+        // doesn't name itself in an effect of its own functions. Both were taken before.
+        if e[0] == "S0202" || e[0] == "S0310" {
+            let want = e[1].as_str().unwrap_or_default();
+            let got = got.unwrap_or_default();
+            let more = if e[0] == "S0202" { "A signal, an origin and an asset are values" } else { "but not in an effect of its own functions" };
+            if !got.starts_with(want.trim_end_matches('.')) || !got.contains(more) {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0102 and S0201 describe `use` imports, which came after the corpus said there were none.
         if e[0] == "S0102" || e[0].as_str().is_some_and(|c| c.eq_ignore_ascii_case("S0201")) {
             let want = e[1].as_str().unwrap_or_default();

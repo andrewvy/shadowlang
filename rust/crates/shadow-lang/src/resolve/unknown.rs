@@ -3,7 +3,9 @@
 
 use super::{NameCtx, Resolver, builtin_named, detail, err, from_library, starts_upper, suggest, tick_list, type_named, value_named};
 use crate::core::{builtin_typedef, function_names, is_builtin_type, tables, written_builtin};
+use crate::defaults::Made;
 use crate::foreign::names::{self, Here, Known, Meant};
+use crate::print::print_type;
 use crate::surface::{SExpr, SExprKind};
 use serde_json::json;
 use shadow_core::ast::TypeDef;
@@ -304,6 +306,31 @@ pub(super) fn unknown_record(ctx: &dyn NameCtx, name: &str, span: Span) -> Box<S
         detail(&[("name", json!(name)), ("suggestions", json!(close))]),
         DiagParts::default().id("S0202").span(span).label("not found on this branch").help(help.into_iter().collect()),
     )
+}
+
+/// `name` is declared, and not as a type. `alone`: it is written without type arguments. With one
+/// a trait is the type of its impls, `Order<Planet>`.
+pub(super) fn not_a_type(ctx: &dyn NameCtx, name: &str, t: &TypeDef, alone: bool, span: Span) -> Option<Box<ShadowError>> {
+    let (what, its) = match t {
+        TypeDef { trait_: true, .. } if alone => ("a trait", None),
+        TypeDef { origin: Some(_), .. } => ("an origin", Some("Origin".to_string())),
+        TypeDef { asset: Some(_), .. } => ("an asset", Some("Asset".to_string())),
+        TypeDef { signal: Some(of), .. } => {
+            ("a signal", Some(format!("Signal<{}>", print_type(of, &Made { params: &[], defs: &|h| ctx.type_def(h) }, None, &[]))))
+        }
+        _ => return None,
+    };
+    let help = match its {
+        Some(its) => rename(format!("the type of `{name}` is `{its}`"), span, &its),
+        None => Help::msg(format!("for any type that has it, take a type parameter, as in `fn f<a: {name}>(x: a)`")),
+    };
+    Some(err(
+        "resolve",
+        format!("`{name}` is {what}, not a type"),
+        Some(span.start),
+        detail(&[("name", json!(name))]),
+        DiagParts::default().id("S0202").span(span).label("expected a type").help(vec![help]),
+    ))
 }
 
 /// The error for a type that nothing here has. `args` is how many types it was given, and `span`

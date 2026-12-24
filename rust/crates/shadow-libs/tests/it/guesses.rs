@@ -414,6 +414,27 @@ async fn a_signature_that_says_too_little_is_fixed() {
     check(&functions.map(|(written, words, fixed)| (written.to_string(), words, fixed.to_string()))).await;
 }
 
+/// What is wrong with one of the effects of a set is said there, and put right there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effect_is_fixed_where_it_stands() {
+    let functions = [
+        ("(): Int / {Clock, Fail<Txt>} { 1 }", "a type with a similar name exists: `Text`", "(): Int / {Clock, Fail<Text>} { 1 }"),
+        ("(): Int / {Fail<List<Usr>>, Log} { 1 }", "a type with a similar name exists: `User`", "(): Int / {Fail<List<User>>, Log} { 1 }"),
+        ("(g: fn() -> Int / {Fail<Txt>}): Int { 1 }", "a type with a similar name exists: `Text`", "(g: fn() -> Int / {Fail<Text>}): Int { 1 }"),
+        ("(): Int / {Clock, Clok, Log} { 1 }", "an effect with a similar name exists: `Clock`", "(): Int / {Clock, Clock, Log} { 1 }"),
+        ("(): Int / {Clock, Fial<Text>} { 1 }", "an effect with a similar name exists: `Fail`", "(): Int / {Clock, Fail<Text>} { 1 }"),
+        ("(): Int / {Clock, log} { 1 }", "the effect is `Log`, with a capital letter", "(): Int / {Clock, Log} { 1 }"),
+        ("(): Int / {Clock, Db<usres>} { 1 }", "did you mean `Db<users>`?", "(): Int / {Clock, Db<users>} { 1 }"),
+        (
+            "(): Int { handle 1 with Fial<Text> { fail(_e) => 2 } }",
+            "a local effect with a similar name exists: `Fail`",
+            "(): Int { handle 1 with Fail<Text> { fail(_e) => 2 } }",
+        ),
+        ("(): Int / {Clock, Fail<Text, Int>} { 1 }", "write `Fail<T>`", ""),
+    ];
+    check(&functions.map(|(written, words, fixed)| (written.to_string(), words, fixed.to_string()))).await;
+}
+
 /// What a call leaves out gets a hole in the place that it has, going by the types of the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_argument_is_a_hole_where_it_goes() {

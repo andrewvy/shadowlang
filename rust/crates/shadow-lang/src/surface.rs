@@ -21,7 +21,7 @@ pub enum SType {
     Fn {
         params: Vec<SType>,
         ret: Box<SType>,
-        effects: Vec<String>,
+        effects: Vec<SEffect>,
         pos: Pos,
         #[serde(skip_serializing_if = "Option::is_none")]
         end: Option<Pos>,
@@ -29,7 +29,7 @@ pub enum SType {
     /// A set of effects as a type argument: `Setup<{Db, e}>`.
     #[serde(rename = "effects")]
     Effects {
-        effects: Vec<String>,
+        effects: Vec<SEffect>,
         pos: Pos,
         #[serde(skip_serializing_if = "Option::is_none")]
         end: Option<Pos>,
@@ -46,6 +46,30 @@ impl SType {
         match self {
             SType::Name { end, .. } | SType::Fn { end, .. } | SType::Effects { end, .. } => *end,
         }
+    }
+}
+
+/// An effect in a set as written: `Db`, `Http<stripe>`, `Fail<Text>`, or a parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SEffect {
+    /// All of it, as code is printed.
+    pub text: String,
+    /// What it has in brackets, read as types. An origin's address and `Db<library.*>` aren't.
+    pub args: Vec<SType>,
+    pub at: Span,
+    /// Where its name is, without the brackets.
+    pub name_at: Span,
+}
+
+impl SEffect {
+    pub fn name(&self) -> &str {
+        self.text.split('<').next().unwrap_or(&self.text)
+    }
+}
+
+impl Serialize for SEffect {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text)
     }
 }
 
@@ -353,7 +377,7 @@ pub struct TraitMethodDecl {
     pub name: String,
     pub params: Vec<SParam>,
     pub ret: SType,
-    pub effects: Vec<String>,
+    pub effects: Vec<SEffect>,
     pub pos: Pos,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<SExpr>,
@@ -381,7 +405,7 @@ pub enum Decl {
         name: String,
         params: Vec<SParam>,
         ret: SType,
-        effects: Vec<String>,
+        effects: Vec<SEffect>,
         body: SExpr,
         pos: Pos,
         /// The `/ {..}` part of the signature, when present.
@@ -487,10 +511,11 @@ impl Decl {
 
 /// A written type as text again, for effect atoms with type arguments (`Fail<List<Text>>`).
 pub fn s_type_text(t: &SType) -> String {
+    let set = |effects: &[SEffect]| format!("{{{}}}", effects.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join(", "));
     match t {
         SType::Fn { params, ret, effects, .. } => {
             let ps: Vec<String> = params.iter().map(s_type_text).collect();
-            let eff = if effects.is_empty() { String::new() } else { format!(" / {{{}}}", effects.join(", ")) };
+            let eff = if effects.is_empty() { String::new() } else { format!(" / {}", set(effects)) };
             format!("fn({}) -> {}{eff}", ps.join(", "), s_type_text(ret))
         }
         SType::Name { name, args, .. } => {
@@ -501,7 +526,7 @@ pub fn s_type_text(t: &SType) -> String {
                 format!("{name}<{}>", a.join(", "))
             }
         }
-        SType::Effects { effects, .. } => format!("{{{}}}", effects.join(", ")),
+        SType::Effects { effects, .. } => set(effects),
     }
 }
 
