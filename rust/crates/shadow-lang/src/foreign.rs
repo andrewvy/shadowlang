@@ -447,7 +447,7 @@ impl<'a> Place<'a> {
     }
 }
 
-fn opens(t: &Tok) -> bool {
+pub(crate) fn opens(t: &Tok) -> bool {
     t.t == T::TextStart || t.t == T::Sym && matches!(t.v.as_str(), "(" | "[" | "{" | "#[")
 }
 

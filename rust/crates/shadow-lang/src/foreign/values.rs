@@ -735,7 +735,7 @@ impl Place<'_> {
         says(format!("use `{here}`"), surely(format!("replace `{word}` with `{here}`"), vec![replace(span, here)]))
     }
 
-    /// `(1, 2)` and `let (a, b) = p;`
+    /// `(1, 2)`, a block that ends with `1, 2`, and `let (a, b) = p;`
     fn value_tuple(&self) -> Found {
         if self.name(-1) == "let" && self.is(0, "(") {
             let (close, commas) = self.parts(self.at);
@@ -748,13 +748,24 @@ impl Place<'_> {
             };
             return says(super::NO_TUPLES, self.span(self.at, close + 1), "expected a name", vec![help]);
         }
-        self.after(What::Value)?;
-        let (open, close) = self.around(self.at).filter(|(open, _)| self.is(0, ",") && self.t(*open).is_sym("("))?;
+        let first = self.after(What::Value).filter(|_| self.is(0, ","))?;
+        let (open, close) = self.around(self.at)?;
+        let block = self.t(open).is_sym("{");
+        // Not in `f({ a, b })`, which is a record elsewhere, and `fn f(): Int {Db, Log} { 1 }`, nor
+        // in `f(if a, b { .. })`, where the value isn't all that stands before the `,`.
+        let is_other = || open.checked_sub(1).is_some_and(|i| ["=", "(", "[", ",", ":"].iter().any(|s| self.t(i).is_sym(s))) || self.t(close + 1).is_sym("{");
+        if if block { is_other() } else { !self.t(open).is_sym("(") || first != open + 1 } {
+            return None;
+        }
+        let (all, pair) = match block {
+            true => (self.span(first, close), vec![insert(self.t(first).pos, "Pair.of("), insert(self.t(close - 1).end, ")")]),
+            false => (self.span(open, close + 1), vec![insert(self.t(open).pos, "Pair.of")]),
+        };
         let help = match self.parts(open).1.len() {
-            1 => vec![maybe("`Pair` holds two values", vec![insert(self.t(open).pos, "Pair.of")]), super::named_fields("or declare a record")],
+            1 => vec![maybe("`Pair` holds two values", pair), super::named_fields("or declare a record")],
             _ => vec![super::named_fields("declare a record")],
         };
-        says(super::NO_TUPLES, self.span(open, close + 1), "expected one value", help)
+        says(super::NO_TUPLES, all, "expected one value", help)
     }
 }
 

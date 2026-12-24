@@ -121,6 +121,9 @@ const VALUES: &[Habit] = &[
     ("[x for x in xs]", "there are no loops", ""),
     ("(1, 2)", "no tuples", "Pair.of(1, 2)"),
     ("(1, 2, 3)", "no tuples", ""),
+    ("let a = 1; a + 1, 2", "no tuples", "let a = 1; Pair.of(a + 1, 2)"),
+    ("if x { 1, 2 } else { y }", "no tuples", "if x { Pair.of(1, 2) } else { y }"),
+    ("1, 2, 3", "no tuples", ""),
     ("[0..n]", "no `..` between numbers", "[List.range(0, n)]"),
     ("map(1..10, f)", "no `..` between numbers", "map(List.range(1, 10), f)"),
     ("map(a..b, f)", "`List.range(a, b)`", "map(a.b, f)"),
@@ -318,6 +321,24 @@ const FILES: &[Habit] = &[
     ("@app.get(\"/\")\nfn a(): Int { 1 }", "listed in a router", ""),
 ];
 
+/// Type parameters, which are written small.
+const PARAMETERS: &[Habit] = &[
+    ("fn a<T>(x: T): Option<T> { Some(x) }\nfn b<T>(x: T): T { x }", "`t`, here and where", "fn a<t>(x: t): Option<t> { Some(x) }\nfn b<T>(x: T): T { x }"),
+    ("fn a<K: Eq, V>(m: Map<K, V>): fn(K) -> V { get(m) }", "`k`, here and where", "fn a<k: Eq, V>(m: Map<k, V>): fn(k) -> V { get(m) }"),
+    ("fn a<k: Eq, V>(m: Map<k, V>): fn(k) -> V { get(m) }", "`v`, here and where", "fn a<k: Eq, v>(m: Map<k, v>): fn(k) -> v { get(m) }"),
+    ("fn a<E>(f: fn() -> Int / {E}): Int / {E} { f() }", "`e`, here and where", "fn a<e>(f: fn() -> Int / {e}): Int / {e} { f() }"),
+    (
+        "type Tree<Item> = | Leaf | Node(Item, Tree<Item>)\ntype Item = { n: Int }",
+        "`item`",
+        "type Tree<item> = | Leaf | Node(item, Tree<item>)\ntype Item = { n: Int }",
+    ),
+    ("trait Loud<T> { fn loud(x: T): Text\nfn quiet(x: T): Text }", "`t`", "trait Loud<t> { fn loud(x: t): Text\nfn quiet(x: t): Text }"),
+    ("impl<T> Loud<Box<T>> { fn loud(x: Box<T>): Text { T.loud(x) } }", "`t`", "impl<t> Loud<Box<t>> { fn loud(x: Box<t>): Text { T.loud(x) } }"),
+    ("fn a<T>(): Int { 1 }", "write `t`\"", "fn a<t>(): Int { 1 }"),
+    // A value can be called that too.
+    ("trait Loud<_x> { fn loud(_x: Int): Text }", "a value that isn't used", "trait Loud<x> { fn loud(_x: Int): Text }"),
+];
+
 fn check(wrong: &mut Vec<String>, before: &str, after: &str, habit: Habit) {
     check_as(wrong, "S0102", before, after, habit)
 }
@@ -382,6 +403,15 @@ fn a_word_of_other_languages_is_a_name_once_something_has_it() {
     }
     let said = parse_program("fn f(p: P): Int { let { type } = p; 1 }").unwrap_err();
     assert!(said.help[0].message.contains("`type: x` takes the field `type`"), "{}", said.to_json());
+}
+
+/// The value before the `,` is only the condition.
+#[test]
+fn a_comma_in_an_if_makes_no_tuple() {
+    for body in ["g(fn() => if n < 0, n { 1 } else { 2 })", "(if n < 0, n { 1 } else { 2 })"] {
+        let said = parse_program(&format!("fn f(n: Int): Int {{ {body} }}")).unwrap_err();
+        assert_eq!((said.id.as_deref(), said.text.as_str()), (Some("S0100"), "expected `{` to start a block, found `,`"), "{body}");
+    }
 }
 
 #[test]
@@ -457,5 +487,6 @@ fn what_other_languages_have_is_explained() {
     ARMS.iter().for_each(|h| check(&mut wrong, "fn f(): Int { match x { ", " } }", *h));
     TYPES.iter().for_each(|h| check(&mut wrong, "fn f(x: ", "): Int { 1 }", *h));
     FILES.iter().for_each(|h| check(&mut wrong, "", "", *h));
+    PARAMETERS.iter().for_each(|h| check_as(&mut wrong, "S0105", "", "", *h));
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
 }

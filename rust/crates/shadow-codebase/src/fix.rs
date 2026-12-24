@@ -147,19 +147,24 @@ impl<'a> Fixing<'a> {
             // What leads back to a text that was there before doesn't help, nor does what was
             // applied to that text.
             let Some(back) = self.states.iter().position(|s| s.source == next) else { return Some(next) };
-            self.states.truncate(back + 1);
-            let back = &mut self.states[back];
-            self.applied.truncate(back.applied);
-            let tried = back.choose(self.opts);
-            back.refused.extend(tried.into_iter().map(|c| c.key));
-            self.in_vain += 1;
+            let tried = self.states[back].choose(self.opts);
+            self.back_to(back, tried.into_iter().map(|c| c.key));
         }
         None
     }
 
+    /// Go on from an earlier text, without these fixes.
+    fn back_to(&mut self, state: usize, refused: impl IntoIterator<Item = Key>) {
+        self.states.truncate(state + 1);
+        self.applied.truncate(self.states[state].applied);
+        self.states[state].refused.extend(refused);
+        self.in_vain += 1;
+    }
+
     fn look(&mut self, source: String, checks: bool, found: Vec<Value>) {
         let chosen = std::mem::take(&mut self.chosen);
-        let mut after = State { source, checks, found, applied: self.applied.len() + chosen.len(), refused: HashSet::new(), breaking: None };
+        let applied = self.applied.len() + chosen.len();
+        let mut after = State { source, checks, found, applied, refused: HashSet::new(), breaking: None, written: vec![] };
         if let Some(now) = self.states.last_mut() {
             let breaks = after.stage() < now.stage();
             if breaks && chosen.len() > 1 {
@@ -168,18 +173,28 @@ impl<'a> Fixing<'a> {
                 return;
             }
             let edits = in_order(&now.source, &chosen);
-            let written = written(&edits);
-            let useless: Vec<Key> = chosen.iter().filter(|c| breaks || after.asks_again(c, &written, self.opts)).map(|c| c.key.clone()).collect();
+            let written = written(&edits, &chosen, now.applied);
+            let useless: Vec<Key> = written.iter().filter(|w| breaks || after.asks_again(w, self.opts).is_some()).map(|w| w.key.clone()).collect();
             if !useless.is_empty() {
                 now.refused.extend(useless);
                 now.breaking = None;
                 self.in_vain += 1;
                 return;
             }
+            after.written = now.written.iter().map(|w| w.moved(&edits)).chain(written).collect();
             // Text that can't be read has one error at a time, so it isn't given up while less of
             // it is left after each of them. The texts before it aren't needed for that.
             after.refused = now.refused.iter().map(|(id, says, at)| (id.clone(), says.clone(), moved(&edits, *at))).collect();
             after.breaking = now.breaking.and_then(|n| n.checked_sub(chosen.len())).filter(|n| *n > 0);
+            // A fix that the ones after it make necessary again doesn't help either.
+            let again = after.written.iter().find_map(|w| Some((w.from, w.key.clone(), after.asks_again(w, self.opts)?)));
+            if let Some((from, first, again)) = again {
+                if let Some(back) = self.states.iter().position(|s| s.applied == from) {
+                    return self.back_to(back, [first]);
+                }
+                after.refused.insert(again);
+            }
+            let Some(now) = self.states.last() else { return };
             match now.unread() {
                 Some(rest) if rest < self.left => {
                     self.left = rest;
@@ -207,10 +222,33 @@ impl<'a> Fixing<'a> {
 /// where it starts.
 type Key = (Option<String>, String, i64);
 
+/// What a fix is for: the code of an error, what that says of its place, and what the fix says.
+#[derive(Clone, PartialEq)]
+struct Asked([Option<String>; 3]);
+
 struct Chosen {
     key: Key,
+    asked: Asked,
     edits: Vec<Value>,
     fix: AppliedFix,
+}
+
+/// What a fix has written that made a text longer.
+struct Written {
+    key: Key,
+    asked: Asked,
+    /// How many fixes led to the text that it was applied to.
+    from: usize,
+    /// Where that is now, with what later fixes wrote around it.
+    at: Vec<(i64, i64)>,
+}
+
+impl Written {
+    fn moved(&self, edits: &[(Value, (i64, i64), i64)]) -> Written {
+        let shift = |is: &dyn Fn(i64, i64) -> bool| edits.iter().filter(|(_, (a, b), _)| is(*a, *b)).map(|(_, (a, b), len)| len - (b - a)).sum::<i64>();
+        let place = |(from, to): &(i64, i64)| (from + shift(&|a, b| a < *from && b <= *from), to + shift(&|_, b| b <= *to));
+        Written { at: self.at.iter().map(place).collect(), key: self.key.clone(), asked: self.asked.clone(), ..*self }
+    }
 }
 
 /// A text on the way to the one that is fixed.
@@ -225,6 +263,8 @@ struct State {
     /// How many of its fixes, from the first on, hide other errors when applied at once. One of
     /// them does: it is found by applying half of them, and then half of those or of the others.
     breaking: Option<usize>,
+    /// What the fixes so far have written.
+    written: Vec<Written>,
 }
 
 /// What `d` says first that can be applied, with where each of its edits is.
@@ -235,6 +275,18 @@ fn applicable<'d>(d: &'d Value, lines: &[usize], o: &FixOptions) -> Option<(&'d 
 
 fn edits_of(help: &Value) -> &[Value] {
     help["edits"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str().map(String::from)
+}
+
+fn asked(d: &Value, help: &Value) -> Asked {
+    Asked([&d["id"], &d["label"], &help["message"]].map(text))
+}
+
+fn key(d: &Value, help: &Value, ranges: &[(i64, i64)]) -> Key {
+    (text(&d["id"]), text(&help["message"]).unwrap_or_default(), ranges[0].0)
 }
 
 impl State {
@@ -261,8 +313,7 @@ impl State {
         for d in &self.found {
             let Some((help, ranges)) = applicable(d, &lines, opts) else { continue };
             let edits = edits_of(help);
-            let text = |v: &Value| v.as_str().map(String::from);
-            let key = (text(&d["id"]), text(&help["message"]).unwrap_or_default(), ranges[0].0);
+            let key = key(d, help, &ranges);
             let clash = |&(a, b): &(i64, i64)| {
                 taken.iter().any(|&(c, end)| (a < end && c < b) || a == c || (a == b && a > c && a < end) || (c == end && c > a && c < b))
             };
@@ -277,7 +328,7 @@ impl State {
                 line: edits[0]["span"]["start"]["line"].as_i64(),
             };
             taken.extend(ranges);
-            chosen.push(Chosen { key, edits: edits.to_vec(), fix });
+            chosen.push(Chosen { key, asked: asked(d, help), edits: edits.to_vec(), fix });
             if chosen.len() == most {
                 break;
             }
@@ -285,14 +336,17 @@ impl State {
         chosen
     }
 
-    /// Whether this text, which `fix` led to, asks for the same again where that has `written`
-    /// something, so that it would only get longer: `Int.toText(Int.toText(x))`.
-    fn asks_again(&self, fix: &Chosen, written: &[(Value, (i64, i64))], opts: &FixOptions) -> bool {
+    /// The fix that this text asks for where an earlier one was `written` for the same, if it would
+    /// only get longer: `Int.toText(Int.toText(x))`. In `List.map(xs, f).map(g)` the second `.map(`
+    /// goes, as the first one did.
+    fn asks_again(&self, written: &Written, opts: &FixOptions) -> Option<Key> {
         let lines = line_lengths(&self.source);
-        let own: Vec<(i64, i64)> = written.iter().filter(|(e, (a, b))| a < b && fix.edits.contains(e)).map(|(_, at)| *at).collect();
-        self.found.iter().filter_map(|d| Some((d, applicable(d, &lines, opts)?))).any(|(d, (help, ranges))| {
-            let same = d["id"].as_str() == fix.key.0.as_deref() && help["message"] == fix.key.1.as_str();
-            same && ranges.iter().any(|(a, b)| own.iter().any(|(from, to)| a <= to && from <= b))
+        let touches = |(a, b): &(i64, i64)| written.at.iter().any(|(from, to)| a <= to && from <= b);
+        let takes_nothing_else = |(a, b): &(i64, i64)| a == b || written.at.iter().any(|(from, to)| from <= a && b <= to);
+        self.found.iter().find_map(|d| {
+            let (help, ranges) = applicable(d, &lines, opts)?;
+            let again = asked(d, help) == written.asked && ranges.iter().any(touches) && ranges.iter().all(takes_nothing_else);
+            again.then(|| key(d, help, &ranges))
         })
     }
 }
@@ -307,18 +361,19 @@ fn in_order(source: &str, fixes: &[Chosen]) -> Vec<(Value, (i64, i64), i64)> {
     all
 }
 
-/// Where the text of each edit stands once all are applied: only of those that make it longer.
-fn written(edits: &[(Value, (i64, i64), i64)]) -> Vec<(Value, (i64, i64))> {
+/// What each of some fixes writes, whose `edits` are applied to the text that `from` fixes led to.
+fn written(edits: &[(Value, (i64, i64), i64)], fixes: &[Chosen], from: usize) -> Vec<Written> {
     let mut moved = 0;
-    let mut out = vec![];
-    for (e, (from, to), len) in edits {
-        let at = from + moved;
-        moved += len - (to - from);
-        if len > &(to - from) {
-            out.push((e.clone(), (at, at + len)));
+    let mut longer = vec![];
+    for (e, (a, b), len) in edits {
+        let at = a + moved;
+        moved += len - (b - a);
+        if len > &(b - a) {
+            longer.push((e, (at, at + len)));
         }
     }
-    out
+    let of = |c: &Chosen| longer.iter().filter(|(e, _)| c.edits.contains(e)).map(|(_, at)| *at).collect();
+    fixes.iter().map(|c| Written { key: c.key.clone(), asked: c.asked.clone(), from, at: of(c) }).collect()
 }
 
 /// Where that is which was at `place`.
@@ -400,6 +455,36 @@ mod tests {
     fn a_fix_that_asks_for_itself_again_is_left_out() {
         let (text, applied) = fixed("a b", |t| vec![error(t, "type", "a", "f(a)"), error(t, "type", "b", "c")]);
         assert_eq!((text.as_str(), applied), ("a c", vec!["b to c".to_string()]));
+    }
+
+    /// An error whose fix calls `f` with what stands before `end`, and drops that. `""`: with all of it.
+    fn call(source: &str, label: &str, f: &str, end: &str) -> Option<Value> {
+        let at = if end.is_empty() { source.len() } else { source.find(end)? } + 1;
+        let edit =
+            |from: usize, to: usize, text: &str| json!({ "span": { "start": { "line": 1, "col": from }, "end": { "line": 1, "col": to } }, "text": text });
+        let help = json!({ "message": format!("call {f}"), "applicability": "maybe", "edits": [edit(1, 1, &format!("{f}(")), edit(at, at + end.len(), ")")] });
+        Some(json!({ "id": "S0001", "code": "type", "label": label, "pos": { "line": 1, "col": 1 }, "help": [help] }))
+    }
+
+    /// `a`, `f(a)`, `g(f(a))`, and so on.
+    #[test]
+    fn fixes_that_lead_to_each_other_are_left_out() {
+        let next = |t: &str| if t.starts_with("f(") { call(t, "no g", "g", "") } else { call(t, "no f", "f", "") };
+        let (text, applied) = fixed("a", |t| vec![next(t)]);
+        assert_eq!((text.as_str(), applied), ("a", vec![]));
+        // The others are applied all the same.
+        let (text, applied) = fixed("a b", |t| vec![next(t), error(t, "type", "b", "c")]);
+        assert_eq!((text.as_str(), applied), ("a c", vec!["b to c".to_string()]));
+    }
+
+    #[test]
+    fn one_after_the_other_is_not_the_same_again() {
+        // `x.map(..).map(..)`
+        let (text, applied) = fixed("x.m.m.m", |t| vec![call(t, "no methods", "m", ".m")]);
+        assert_eq!((text.as_str(), applied.len()), ("m(m(m(x)))", 3));
+        // `Some(Some(1))`
+        let (text, applied) = fixed("a", |t| vec![call(t, &format!("{} more", 3 - t.len() / 3), "f", "").filter(|_| t.len() < 10)]);
+        assert_eq!((text.as_str(), applied.len()), ("f(f(f(a)))", 3));
     }
 
     #[test]

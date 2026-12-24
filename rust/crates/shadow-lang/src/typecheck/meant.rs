@@ -1,7 +1,7 @@
 //! What code most likely means that uses a value as other languages do: as if it had methods, or
 //! where a value of another type is wanted.
 
-use super::{CErr, Checker, DiagParts, Expectation, SECRET_NOTE, TypeEnv, compares_order, head_key, key, result_expr, returned, suggest, tick};
+use super::{CErr, Checker, DiagParts, Expectation, SECRET_NOTE, TypeEnv, compares_order, head_key, key, result_expr, suggest, tick};
 use crate::core::children;
 use crate::foreign::names::{self, Known, Meant};
 use crate::lexer::{T, Tok, lex};
@@ -255,7 +255,7 @@ impl<'e> Checker<'e> {
     }
 
     /// Can a function that takes or gives a `p` take or give a `t`?
-    fn goes_with(&self, p: &Type, t: &Type) -> bool {
+    pub(super) fn goes_with(&self, p: &Type, t: &Type) -> bool {
         self.goes(p, t, &mut |_, _| true)
     }
 
@@ -291,9 +291,14 @@ impl<'e> Checker<'e> {
 
     /// The expression at `at`, last, after all that it is in.
     fn way_to(&self, at: &NodeSpan) -> Vec<&'e Expr> {
-        fn go<'a>(e: &'a Expr, at: &NodeSpan, way: &mut Vec<&'a Expr>) -> bool {
+        self.way(&|e| e.span.as_deref().is_some_and(|s| std::ptr::eq(s, at)))
+    }
+
+    /// The first expression that `is` it, last, after all that it is in.
+    pub(super) fn way(&self, is: &dyn Fn(&Expr) -> bool) -> Vec<&'e Expr> {
+        fn go<'a>(e: &'a Expr, is: &dyn Fn(&Expr) -> bool, way: &mut Vec<&'a Expr>) -> bool {
             way.push(e);
-            if e.span.as_deref().is_some_and(|s| std::ptr::eq(s, at)) || children(e).into_iter().any(|c| go(c, at, way)) {
+            if is(e) || children(e).into_iter().any(|c| go(c, is, way)) {
                 return true;
             }
             way.pop();
@@ -301,7 +306,7 @@ impl<'e> Checker<'e> {
         }
         let mut way = vec![];
         if let Some(body) = self.body {
-            go(body, at, &mut way);
+            go(body, is, &mut way);
         }
         way
     }
@@ -677,26 +682,6 @@ impl<'e> Checker<'e> {
         let way = self.at.as_deref().map(|at| self.way_to(at)).unwrap_or_default();
         let [.., above, _] = way[..] else { return false };
         matches!(&above.k, ExprKind::Call { pipe: false, .. }) && operator(above).is_none()
-    }
-
-    /// The error for the branch at `first` of `whole`, which gives a `had`, where it is that one
-    /// that doesn't give what the function has to, and not the later one, which gives a `has`.
-    pub(super) fn other_branch(&mut self, whole: &Expr, first: &Expr, had: &Type, has: &Type) -> Option<CErr> {
-        fn gives(e: &Expr, sought: &Expr) -> bool {
-            let e = result_expr(e);
-            std::ptr::eq(e, sought)
-                || match &e.k {
-                    ExprKind::If { t, e, .. } => gives(t, sought) || gives(e, sought),
-                    ExprKind::Match { cases, .. } => cases.iter().any(|c| gives(&c.body, sought)),
-                    _ => false,
-                }
-        }
-        let ExprKind::Lam { body, .. } = &self.body?.k else { return None };
-        let (declared, at) = self.declared.clone()?;
-        if !gives(body, whole) || !self.goes_with(&declared, has) || self.goes_with(&declared, had) {
-            return None;
-        }
-        self.expect(had, &declared, returned(result_expr(first), at)).err()
     }
 
     /// The error for `whole`, which is `x?` for an `x` that is a `value`, where the function gives a
