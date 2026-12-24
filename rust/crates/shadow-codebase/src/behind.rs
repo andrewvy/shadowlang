@@ -44,7 +44,7 @@ pub(crate) struct Behind {
 
 impl Edited {
     /// Is `n` on an older version of something after the edit?
-    fn leaves(&self, n: &str) -> bool {
+    pub(crate) fn leaves(&self, n: &str) -> bool {
         self.todos.iter().map(|t| &t.name).chain(self.behind.iter().map(|b| &b.name)).any(|x| x == n)
     }
 }
@@ -163,7 +163,7 @@ impl Codebase {
     }
 
     /// The names that the code of `from` gets to by those it uses, up to where it `ends`.
-    fn gets_to<'n>(&self, naming: &Naming<'n>, from: impl Iterator<Item = &'n str>, ends: &dyn Fn(&str) -> bool) -> HashSet<&'n str> {
+    pub(crate) fn gets_to<'n>(&self, naming: &Naming<'n>, from: impl Iterator<Item = &'n str>, ends: &dyn Fn(&str) -> bool) -> HashSet<&'n str> {
         let (cycles, mut out) = (cycles(naming.ns), HashSet::new());
         let mut due: Vec<&str> = from.collect();
         while let Some(n) = due.pop() {

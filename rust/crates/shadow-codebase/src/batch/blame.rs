@@ -263,7 +263,7 @@ fn places(e: &Expr) -> IndexMap<&str, Option<Span>> {
 }
 
 /// Why something waits for these.
-pub(super) fn follows_first(names: &[String]) -> String {
+pub(crate) fn follows_first(names: &[String]) -> String {
     format!("it uses {}, which {} to follow first", listed(names), if names.len() == 1 { "has" } else { "have" })
 }
 
