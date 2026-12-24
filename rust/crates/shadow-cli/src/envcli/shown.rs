@@ -28,6 +28,8 @@ pub struct Shown<'a> {
     pub needs: Option<&'a str>,
     /// The function that gives the routes of the version that it serves, or that it would get.
     pub router: Router,
+    /// Whether the next promote takes those.
+    pub takes: bool,
     /// What answers each route that its router gave.
     pub routed: Vec<Routed>,
     /// The routes whose answers are made by an impl.
@@ -48,7 +50,7 @@ enum Line {
 impl<'a> Shown<'a> {
     pub fn new(look: Look, rec: &'a EnvRecord) -> Shown<'a> {
         let router = Router::Missing(None);
-        Shown { look, rec, needs: None, router, routed: vec![], responds: vec![], waits: RouteChanges::default(), every_route: false }
+        Shown { look, rec, needs: None, router, takes: false, routed: vec![], responds: vec![], waits: RouteChanges::default(), every_route: false }
     }
 
     pub fn approvals(&self) -> Vec<String> {
@@ -93,8 +95,9 @@ impl<'a> Shown<'a> {
 
     fn no_routes(&self) -> Vec<String> {
         let env = &self.rec.env;
-        if let (Router::Is(name), None, None) = (&self.router, &self.rec.ns, self.needs) {
-            return self.wrapped(&format!("{NONE} yet: the first promote takes those of `{name}`"));
+        if let (Router::Is(name), true) = (&self.router, self.takes) {
+            let next = if self.rec.ns.is_none() { "first" } else { "next" };
+            return self.wrapped(&format!("{NONE} yet: the {next} promote takes those of `{name}`"));
         }
         let help = self.wrapped(&format!("help: {}", self.router.help(Some(env))));
         [

@@ -10,6 +10,7 @@ use crate::look::{Look, cut, pad, width, wrap};
 use crate::records::{DataUse, EffectDelta, Entries, Evidence, LibraryChange, RouteData, TestResult, no_time};
 use crate::requests::number_of;
 use crate::review::{data_words, effect_words, lowered_line, rule_changes, rule_word, served, unconfirmed_lines};
+use crate::routes::{Router, has_routes};
 use crate::tested::{fail, failures, pass};
 use crate::util::count;
 use crate::waiting::brief;
@@ -93,11 +94,14 @@ impl Environments {
     }
 
     /// Why an environment that serves these entry points of a version answers nothing, and what
-    /// helps, after an empty line. Nothing if it has some.
+    /// helps, after an empty line. Nothing if it has routes, or schedules alone as its code does.
     pub async fn unrouted(&mut self, look: &Look, env: &str, ns: Option<&str>, entries: &Entries) -> Vec<String> {
-        let Some(ns) = ns.filter(|_| entries.is_empty()) else { return vec![] };
+        let Some(ns) = ns.filter(|_| !has_routes(entries)) else { return vec![] };
         let Ok(names) = self.cb.get_ns(ns).await else { return vec![] };
         let Ok(why) = self.router_in(&names).await else { return vec![] };
+        if !entries.is_empty() && matches!(why, Router::Missing(_)) {
+            return vec![];
+        }
         let says = marked(look, &look.yellow("!"), &format!("{env} has no routes yet: {}", why.why()), &[], Some(why.help(Some(env))));
         [vec![String::new()], says].concat()
     }

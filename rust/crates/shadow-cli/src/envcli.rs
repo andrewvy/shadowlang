@@ -13,13 +13,14 @@ use crate::workspace::{R, Workspace, err, err_help};
 use crate::{Args, RUN_AGAIN, finish_when_approved, out, requestcli, servers, standing, to_v};
 use serde_json::{Map, Value};
 use shadow_codebase::TableNames;
+use shadow_core::ast::Def;
 use shadow_core::error::Help;
 use shadow_core::text::line;
 use shadow_deploy::comments::About;
 use shadow_deploy::env::{SetConfig, routed_of};
 use shadow_deploy::limits;
 use shadow_deploy::records::{Entries, EnvRecord};
-use shadow_deploy::routes::Router;
+use shadow_deploy::routes::{Router, has_routes};
 use shadow_deploy::tables::{self, Done};
 use shadow_deploy::util::iso_now;
 use shadow_runtime::router::ROUTER;
@@ -55,18 +56,38 @@ pub(crate) async fn command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
 }
 
+/// What `--grant` names. `Net<Resend>`, as code says it, is the address that the origin `Resend`
+/// stands for in this version.
+pub async fn granted(ws: &mut Workspace, a: &Args, version: &str) -> R<Vec<String>> {
+    let mut all: Vec<String> = a.all("grant").iter().flat_map(|g| g.split(',')).map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect();
+    for grant in &mut all {
+        let Some((effect, name)) = grant.strip_suffix('>').and_then(|g| g.split_once('<')) else { continue };
+        if !matches!(effect.trim_start_matches('+'), "Net" | "Http") {
+            continue;
+        }
+        let names = ws.envs.cb.get_ns(version).await?;
+        let Some(hash) = names.get(name) else { continue };
+        ws.envs.cb.load_shallow([hash]).await?;
+        let stands_for = ws.envs.cb.try_def(hash).and_then(|d| if let Def::Type(t) = &*d { t.origin.clone() } else { None });
+        if let Some(address) = stands_for {
+            *grant = format!("{effect}<{address}>");
+        }
+    }
+    Ok(all)
+}
+
 /// What the options of `create` and `set` ask for.
 struct Asked<'a> {
     /// Routes, schedules and the router, as a record keeps them.
     routes: Entries,
     /// The schedules among them, by name.
     schedules: Vec<&'a str>,
-    grants: Option<Vec<&'a str>>,
+    grants: Option<Vec<String>>,
     steps: Vec<(limits::Of, Option<i64>)>,
 }
 
 impl<'a> Asked<'a> {
-    fn of(a: &'a Args) -> R<Asked<'a>> {
+    async fn of(ws: &mut Workspace, a: &'a Args) -> R<Asked<'a>> {
         let mut routes = Entries::new();
         for r in a.all("route") {
             let mut it = r.split('=');
@@ -100,8 +121,9 @@ impl<'a> Asked<'a> {
                 steps.push((of, limits::asked(of, says)?));
             }
         }
-        let grants = a.has("grant").then(|| a.all("grant").iter().flat_map(|g| g.split(',')).map(str::trim).filter(|g| !g.is_empty()).collect());
-        Ok(Asked { routes, schedules, grants, steps })
+        let main = ws.envs.cb.ns_hash_of("main").await?;
+        let grants = granted(ws, a, &main).await?;
+        Ok(Asked { routes, schedules, grants: a.has("grant").then_some(grants), steps })
     }
 
     /// What it may do then: the effects that are named, or with a `+` before each, what it may do
@@ -110,7 +132,7 @@ impl<'a> Asked<'a> {
         let Some(given) = &self.grants else { return Ok(has) };
         let more: Vec<&str> = given.iter().filter_map(|g| g.strip_prefix('+')).collect();
         if more.is_empty() {
-            return Ok(given.iter().map(|g| g.to_string()).collect());
+            return Ok(given.clone());
         }
         if more.len() < given.len() {
             return Err(err("usage", "--grant takes everything the environment may do, as in Db,Log, or only what to add, as in +Log"));
@@ -121,7 +143,7 @@ impl<'a> Asked<'a> {
 }
 
 async fn create(ws: &mut Workspace, a: &Args, env: &str, json: bool) -> R<u8> {
-    let mut asked = Asked::of(a)?;
+    let mut asked = Asked::of(ws, a).await?;
     // Run again after an approval of the rule, it finds that one and goes on.
     if sets_a_rule(a)
         && let Err(code) = set_env_rule(ws, env, a, json, RUN_AGAIN).await?
@@ -138,7 +160,7 @@ async fn create(ws: &mut Workspace, a: &Args, env: &str, json: bool) -> R<u8> {
     }
     let grants = asked.grants(first.grants.unwrap_or_default())?;
     let steps = limits::with(&first.extra, &asked.steps);
-    if asked.routes.is_empty()
+    if !has_routes(&asked.routes)
         && let Router::Is(name) = router_of_main(ws).await?
     {
         asked.routes.insert(ROUTER.into(), name);
@@ -179,7 +201,7 @@ async fn router_of_main(ws: &mut Workspace) -> R<Router> {
 
 async fn set(ws: &mut Workspace, a: &Args, env: &str, json: bool) -> R<u8> {
     let since = iso_now();
-    let asked = Asked::of(a)?;
+    let asked = Asked::of(ws, a).await?;
     let cur = there(ws, env).await?;
     let to_drop = ["unroute", "unschedule", "no-router"].iter().any(|flag| a.has(flag));
     let nothing = asked.routes.is_empty() && asked.grants.is_none() && asked.steps.is_empty() && !to_drop;
@@ -282,7 +304,8 @@ async fn show(ws: &mut Workspace, a: &Args, env: &str, json: bool) -> R<u8> {
     let needs = needs(ws, &r).await?;
     // Which values answer through an impl, as the evidence of the last promote names them.
     let evidence = tables::evidence(&*ws.envs.cb.store, &r).await?;
-    let router = match &r.ns {
+    let takes = ws.envs.takes_routes(&r, &r.config).await?;
+    let router = match r.ns.as_ref().filter(|_| !takes) {
         Some(ns) => {
             let ns = ws.envs.cb.get_ns(ns).await?;
             ws.envs.router_in(&ns).await?
@@ -292,6 +315,7 @@ async fn show(ws: &mut Workspace, a: &Args, env: &str, json: bool) -> R<u8> {
     let view = Shown {
         needs: needs.as_deref(),
         router,
+        takes,
         routed: routed_of(&mut ws.envs.cb, &r).await?,
         responds: evidence.and_then(|e| e.responds).unwrap_or_default(),
         waits: ws.envs.staged_routes(&r).await?,

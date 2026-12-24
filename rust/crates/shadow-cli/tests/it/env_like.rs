@@ -119,3 +119,33 @@ fn an_environment_says_how_much_a_run_may_compute() {
     let (done, out) = run(work, &["env", "set", "live", "--request-steps", "20k"], "");
     assert!(!done && out.contains("--request-steps takes a number of steps from 1,000,000 to 1,000,000,000,000, or `default`"), "{out}");
 }
+
+#[test]
+fn an_environment_is_told_what_its_code_brings_and_an_origin_is_granted_by_its_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    let app = r#"origin Mail = "https://mail.example"
+
+fn router(): Router { Router.routes([Route.get("/", home)]) }
+
+fn home(): Html { Html.page("Shelf", <p>books</p>) }
+
+fn greet(): Unit / {Net<Mail>} { Http.send(Mail, Request.post("/")); }
+"#;
+    std::fs::write(work.join("app.shd"), app).unwrap();
+    ok(work, &["save"]);
+
+    // What `dev` serves is from before the code was there.
+    let shown = ok(work, &["env", "show", "dev"]);
+    assert!(shown.contains("  Routes     None yet: the next promote takes those of `router`\n"), "{shown}");
+    let set = ok(work, &["env", "set", "dev", "--grant", "+Net<Mail>"]);
+    assert_eq!(set, "✓ Changed dev\n  + may use Net<https://mail.example>\n");
+    assert_eq!(ok(work, &["env", "set", "dev", "--grant", "+Net<Mail>"]), "dev is like that already\n");
+    let (done, says) = run(work, &["env", "set", "dev", "--grant", "+Net<Mial>"], "");
+    assert!(!done && says.contains("`Net<Mial>` is not a grant\nhelp: `Net<https://api.example.com>` is one address\n"), "{says}");
+
+    ok(work, &["promote"]);
+    let shown = ok(work, &["env", "show", "dev"]);
+    assert!(shown.contains("  Routes     from router\n             GET /  home\n"), "{shown}");
+}

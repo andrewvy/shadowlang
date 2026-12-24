@@ -300,15 +300,14 @@ fn check_grant(g: &str) -> Result<()> {
     if base == "Objects" && shadow_lang::core::object_prefix_ok(ix) {
         return Ok(());
     }
-    Err(Box::new(ShadowError::new(
-        "config",
-        format!(
-            "'{g}' is not a grant: narrow Db to a table (Db<links>), to a library's table (Db<acme/accounts.users>) or all of its tables (Db<acme/accounts.*>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
-        ),
-        None,
-        Map::new(),
-        DiagParts { id: Some("S0405".into()), ..Default::default() },
-    )))
+    let help: &[&str] = match base {
+        "Db" => &["`Db<links>` is one table", "`Db<acme/accounts.users>` is one of a library's, and `Db<acme/accounts.*>` all of its tables"],
+        "Http" | "Net" => &["`Net<https://api.example.com>` is one address", "`Net<public>` is any address on the public internet"],
+        "Objects" => &["`Objects<uploads/>` is every key that begins with `uploads/`"],
+        _ => &[],
+    };
+    let parts = DiagParts { id: Some("S0405".into()), ..Default::default() }.help(help.iter().map(|h| Help::msg(*h)).collect());
+    Err(Box::new(ShadowError::new("config", format!("`{g}` is not a grant"), None, Map::new(), parts)))
 }
 
 fn reversible(e: &str) -> bool {
