@@ -366,7 +366,7 @@ mod tests {
         assert!(hello["blocks"].as_array().unwrap().iter().filter(|b| b["k"] == "h").all(|b| b["level"] == 2 && b["id"].is_string()));
 
         // A chapter that only holds sections leads to the first, and counts lead to a chapter.
-        assert_eq!(all.page("14-cheat-sheet", &known).unwrap()["id"], "syntax");
+        assert_eq!(all.page("19-cheat-sheet", &known).unwrap()["id"], "syntax");
         assert_eq!(all.counted("(Section 9 and more)").map(|x| (x.0, x.1)), Some(("(", "Section 9")));
         assert!(all.counted("a section of 9").is_none() && all.counted("section 99").is_none());
         assert!(all.page("nope", &known).is_none());
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn a_question_leads_to_a_page() {
         let on = |q: &str| pages().hits(q).as_array().unwrap().iter().take(3).map(|h| h["page"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        let tables = "data-that-outlives-a-deploy-typed-tables".to_string();
+        let tables = "changing-the-row-type".to_string();
         assert!(on("migrations").contains(&tables), "{:?}", on("migrations"));
         // One still being typed.
         assert!(on("change a table's ty").contains(&tables), "{:?}", on("change a table's ty"));

@@ -1,6 +1,6 @@
 // An API that a page on another origin calls from the browser, with an import
 // route that takes larger bodies, and pages with the headers browsers want.
-// Promote it with `shadow env set dev --router board.router`.
+// In a folder with this file, `shadow init` and `shadow dev` serve board.router.
 
 type Card = { title: Text }
 

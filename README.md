@@ -130,11 +130,11 @@ shadow dev         # serves it, and shows each change as you save the file
 
 On Windows, in PowerShell: `irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex`. Anywhere else, build it with Rust ([rustup.rs](https://rustup.rs)): `cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli`.
 
-Then follow the **[getting-started guide](docs/getting-started.md)**. It goes from hello world to a web API with tables, live pages, approvals and rollback in about an hour. In a clone of this repository, `bash examples/demo.sh` runs the whole loop in one go.
+Then follow the **[getting-started guide](docs/getting-started.md)**. Its first part takes about an hour, from hello world to a version that you ship and roll back. After that come lessons for JSON APIs, tables, pages, background work, teams with agents and approvals, each to take when you need it. In a clone of this repository, `bash examples/demo.sh` runs the whole loop in one go.
 
 ## More docs
 
-- [docs/getting-started.md](docs/getting-started.md): the guide, with a cheat sheet at the end
+- [docs/getting-started.md](docs/getting-started.md): the guide, from the first steps to generics and libraries, with a cheat sheet at the end. `shadow guide` has it in the terminal
 - [docs/compatibility.md](docs/compatibility.md): what will stay the same from 1.0 on
 - [docs/storage.md](docs/storage.md): how a store keeps code, on disk or in a bucket
 - [rust/README.md](rust/README.md): the Rust workspace, its crates and how to run the tests

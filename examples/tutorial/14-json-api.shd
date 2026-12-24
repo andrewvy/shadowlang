@@ -2,9 +2,7 @@
 // JSON with Result<T, HttpError>. Stands on its own. 06-http.shd reads JSON
 // field by field with Request.json; this is the shorter way.
 //
-//   shadow save examples/tutorial/14-json-api.shd --intent "items api"
-//   shadow env set dev --router items.router --grant Db
-//   shadow promote dev
+// In a folder with this file, `shadow init` and `shadow dev` serve items.router.
 
 type NewItem = { title: Text, due: Option<Int>, tags: List<Text> }
 type Item = { list: Text, title: Text, due: Int, tags: List<Text>, by: Text }

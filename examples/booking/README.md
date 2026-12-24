@@ -28,7 +28,7 @@ Things worth a look:
 In an empty folder:
 
 ```sh
-shadow init
+shadow init --no-app
 for lib in ui form access format parts db tzdata; do shadow lib add shadowlang/$lib; done
 shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'
 shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'

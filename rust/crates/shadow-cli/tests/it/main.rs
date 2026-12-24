@@ -25,6 +25,8 @@ mod env_rm;
 mod failed_tests;
 mod flags;
 mod guide;
+#[cfg(unix)]
+mod guide_played;
 #[cfg(target_os = "linux")]
 mod hub_server;
 mod init;

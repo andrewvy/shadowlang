@@ -20,7 +20,7 @@ are written as `%XX`.
 | An edit's upload | one PUT per new object | one pack and the index |
 | Who reads it | every build | this build and newer; a Hub only through its pack endpoints |
 
-Hashes do not change. An object's key is the sh1 hash of its canonical JSON whether it is loose
+Hashes do not change. An object's key is the hash of its canonical JSON (`sh2_`, or `sh1_` for what older builds wrote) whether it is loose
 or in a pack, compression never touches what is hashed, and the codebase checks every definition
 and namespace against its key when it accepts one, exactly as before. A pack is checked against
 its own name (`sh2_` and the sha256 of its bytes, a versioned digest like every other hash) before anything is read from it.
@@ -421,7 +421,7 @@ store far larger than the Hub's would want an index split by pack or by key pref
 
 ## What stays the same
 
-- sh1 hashes and canonical JSON: unchanged, and the golden corpus still checks them.
+- Hashes and canonical JSON: unchanged, and the golden corpus still checks them.
 - The store's two write rules: packs and dictionaries are created once, and the index moves by
   compare-and-swap only.
 - Loose `defs/` and `ns/` objects stay readable forever.

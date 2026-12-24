@@ -8,7 +8,7 @@
 //   - workbench files (*.shd on disk): on save, the changed definitions become
 //     one patch and the //@ marker lines move to the new versions
 //   - one search box (Shadow: Find code) for names, types, effects and routes
-//   - a codebase tree and a "requests" tree that starts from what ran in prod
+//   - trees of the codebase, the branches and the environments
 
 "use strict";
 
@@ -834,7 +834,7 @@ async function serveEnv(context, node) {
     env: { SHADOW_HOME: shadowHome(), SHADOW_AS: identity() },
   });
   term.show();
-  vscode.window.showInformationMessage(`Serving ${env} on http://localhost:${port}. Requests show up under Requests.`, "Open in browser").then((x) => {
+  vscode.window.showInformationMessage(`Serving ${env} on http://localhost:${port}`, "Open in browser").then((x) => {
     if (x) vscode.env.openExternal(vscode.Uri.parse(`http://localhost:${port}/`));
   });
 }
