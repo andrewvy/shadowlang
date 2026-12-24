@@ -20,7 +20,7 @@ use std::sync::Arc;
 const UP: &str = r#"
 fn up.echo(req: Request): Text {
   let h = fn(n: Text) => Option.withDefault(Request.header(req, n), "-");
-  Request.method(req) ++ " " ++ Request.path(req) ++ " q=" ++ Option.withDefault(Request.query(req, "q"), "-") ++
+  Request.method(req) ++ " " ++ Request.path(req) ++ " q=" ++ Text.join(Request.queryAll(req, "q"), ",") ++
     " host=" ++ h("host") ++ " auth=" ++ h("authorization") ++ " cookie=" ++ h("cookie") ++ " custom=" ++ h("x-custom") ++
     " ip=" ++ Request.clientIp(req) ++ " body=" ++ Request.body(req)
 }
@@ -98,7 +98,7 @@ async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
 
     // Method, path, query, headers and body pass; the host is the origin's, never the caller's.
     let r = c
-        .get(format!("{base}/echo?q=1"))
+        .get(format!("{base}/echo?q=1&q=2"))
         .header("authorization", "Bearer t")
         .header("cookie", "shs=s; theme=dark")
         .header("x-custom", "c")
@@ -107,7 +107,7 @@ async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let text = r.text().await.unwrap();
-    assert_eq!(text, format!("GET /echo q=1 host=127.0.0.1:{port} auth=Bearer t cookie=shs=s; theme=dark custom=c ip=127.0.0.1 body="));
+    assert_eq!(text, format!("GET /echo q=1,2 host=127.0.0.1:{port} auth=Bearer t cookie=shs=s; theme=dark custom=c ip=127.0.0.1 body="));
     let posted = c.post(format!("{base}/echo")).body("hello there").send().await.unwrap().text().await.unwrap();
     assert!(posted.starts_with("POST /echo ") && posted.ends_with(" body=hello there"), "{posted}");
 

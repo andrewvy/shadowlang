@@ -132,7 +132,7 @@ const KEPT: &str = "
     List.append#2 List.contains#2 List.fold#2 List.get#1 List.isEmpty#1 List.length#1
     Option.andThen#1 Option.isSome#1 Option.map#1 Option.withDefault#1 Option.withDefault#2
     Request.body#1 Request.clientIp#1 Request.header#1 Request.id#1 Request.method#1 Request.need#1
-    Request.param#1 Request.path#1 Request.query#1 Request.queryAll#1 Request.withAuth#1
+    Request.param#1 Request.path#1 Request.query#1 Request.withAuth#1
     Request.withAuth#2 Request.withBody#1 Request.withBytes#3 Request.withClientIp#1 Request.withTimeout#1
     Response.body#1 Response.bytes#3 Response.isOk#1 Response.status#1
     Secret.wrap#1 Sub.every#2 Text.contains#2 Text.of#1

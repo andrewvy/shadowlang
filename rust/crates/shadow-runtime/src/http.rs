@@ -282,9 +282,38 @@ pub(crate) fn body_json(r: &Value) -> Result<serde_json::Value, Value> {
 
 /// A request's query as a typed one reads it (`by_name`).
 pub(crate) fn query_json(r: &Value) -> serde_json::Value {
-    let mut m = by_name(texts(r, "query"));
-    m.extend(by_name(pairs_kept(r, QUERY_ALL).unwrap_or_default()));
-    serde_json::Value::Object(m)
+    serde_json::Value::Object(by_name(query_pairs(r)))
+}
+
+/// Every name and value of a request's query, in order.
+fn query_pairs(r: &Value) -> Vec<(String, String)> {
+    query_kept(r).map_or_else(|| texts(r, "query"), form_pairs)
+}
+
+fn query_kept(r: &Value) -> Option<&str> {
+    r.field(QUERY_SENT)?.as_str()
+}
+
+/// A request's query as it goes to another server: as it was written, or else as [`write_query`]
+/// writes it.
+pub fn query_sent(r: &Value) -> String {
+    query_kept(r).map_or_else(|| write_query(&texts(r, "query")), String::from)
+}
+
+/// The query with these names and values. A space is `%20`, which every server reads as one: to
+/// some a `+` is a plus.
+fn write_query(pairs: &[(String, String)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().replace('+', "%20")
+}
+
+/// `query` with this value alone under its name, in the place of the first that it had.
+fn query_with(query: &str, name: String, value: String) -> String {
+    let named = |part: &str| form_pairs(part).iter().any(|(k, _)| *k == name);
+    let (at, others): (Vec<_>, Vec<_>) = query.split('&').filter(|part| !part.is_empty()).enumerate().partition(|(_, part)| named(part));
+    let at = at.first().map_or(others.len(), |(i, _)| *i);
+    let mut parts: Vec<String> = others.into_iter().map(|(_, part)| part.to_string()).collect();
+    parts.insert(at, write_query(&[(name, value)]));
+    parts.join("&")
 }
 
 /// The fields of a query, a path or a form as a typed one reads them: under each name the text
@@ -317,11 +346,6 @@ fn form_pairs(s: &str) -> Vec<(String, String)> {
     url::form_urlencoded::parse(s.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
 }
 
-/// `new URLSearchParams(s)`: the first value of each name wins.
-fn search_params(s: &str) -> Vec<(String, String)> {
-    first_of_each(form_pairs(s.strip_prefix('?').unwrap_or(s)).into_iter())
-}
-
 /// The pairs whose name has not come before, in order. A caller sends any number of names, so
 /// this looks each one up in a set rather than in what it has kept.
 fn first_of_each(pairs: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
@@ -335,28 +359,22 @@ fn repeats(pairs: &[(String, String)]) -> bool {
     pairs.iter().any(|(k, _)| !seen.insert(k.as_str()))
 }
 
-/// The pairs of a query or a form that a request keeps whole (`QUERY_ALL`, `FORM_ALL`).
-fn all_pairs(pairs: &[(String, String)]) -> Value {
-    Value::list(pairs.iter().map(|(k, v)| pair(k, v)).collect())
-}
-
-fn pairs_kept(r: &Value, all: &str) -> Option<Vec<(String, String)>> {
-    let pairs = r.field(all)?.as_list()?.iter().filter_map(|kv| kv.as_list());
+/// Every pair of a multipart form whose request keeps them.
+fn form_kept(r: &Value) -> Option<Vec<(String, String)>> {
+    let pairs = r.field(FORM_ALL)?.as_list()?.iter().filter_map(|kv| kv.as_list());
     let text = |x: Option<&Value>| x.and_then(|x| x.as_str()).unwrap_or_default().to_string();
     Some(pairs.map(|kv| (text(kv.first()), text(kv.get(1)))).collect())
 }
 
-/// Every value that a request has under a name, in order. `first` holds the first of each name.
-fn values_of(r: &Value, first: &str, all: &str, name: &str) -> Value {
-    let kept = r.field(all).and_then(|l| l.as_list()).unwrap_or_default().iter().filter_map(|kv| kv.as_list());
-    let some: Vec<Value> = kept.filter(|kv| kv.first().and_then(|k| k.as_str()) == Some(name)).filter_map(|kv| kv.get(1).cloned()).collect();
-    Value::list(if some.is_empty() { lookup(r, first, name).into_iter().collect() } else { some })
+/// The values that these pairs have under a name, in order.
+fn values_of(pairs: Vec<(String, String)>, name: &str) -> Value {
+    Value::list(pairs.into_iter().filter(|(k, _)| k == name).map(|(_, v)| Value::text(v)).collect())
 }
 
 /// Puts the fields of a multipart form, in the order that they were sent, in its request.
 pub fn keep_form(request: &mut Fields, sent: Vec<(String, String)>) {
     if repeats(&sent) {
-        request.insert(FORM_ALL.into(), all_pairs(&sent));
+        request.insert(FORM_ALL.into(), Value::list(sent.iter().map(|(k, v)| pair(k, v)).collect()));
     }
     request.insert("form".into(), text_map(first_of_each(sent.into_iter())));
 }
@@ -376,24 +394,27 @@ pub fn path_and_query(asked: &str) -> (String, Option<String>) {
 pub fn make_request(method: &str, asked: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
     let (path, query) = path_and_query(asked);
     let query = query.unwrap_or_default();
-    let all = form_pairs(&query);
+    let first = first_of_each(form_pairs(&query).into_iter());
     let mut f = Fields::new();
     f.insert("$".into(), Value::text("req"));
     f.insert("method".into(), Value::text(method.to_uppercase()));
     f.insert("path".into(), Value::text(path));
     f.insert("params".into(), text_map(params));
-    f.insert("query".into(), text_map(search_params(&query)));
+    if write_query(&first) != query {
+        f.insert(QUERY_SENT.into(), Value::text(query));
+    }
+    f.insert("query".into(), text_map(first));
     f.insert("headers".into(), text_map(headers));
     f.insert("body".into(), Value::text(body));
-    if repeats(&all) {
-        f.insert(QUERY_ALL.into(), all_pairs(&all));
-    }
     Value::obj(f)
 }
 
-/// A request's fields holding every pair of its query, and of its multipart form, kept only when a
-/// name appears more than once.
-const QUERY_ALL: &str = "queryAll";
+/// A request's field holding its query as it was written, where its `query` alone would give
+/// another one: a name comes more than once, or has no `=` (`?wsdl`), or something is written in
+/// another way than [`write_query`] does.
+const QUERY_SENT: &str = "querySent";
+/// A request's field holding every pair of its multipart form, kept only when a name appears more
+/// than once.
 pub(crate) const FORM_ALL: &str = "formAll";
 
 /// A request's or response's field holding a body that is bytes, not text.
@@ -708,7 +729,7 @@ pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
 /// a form with no fields.
 pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, String)>> {
     if let Some(Value::Obj(_)) = r.field("form") {
-        return Some(pairs_kept(r, FORM_ALL).unwrap_or_else(|| texts(r, "form")));
+        return Some(form_kept(r).unwrap_or_else(|| texts(r, "form")));
     }
     let ct = lookup(r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     if ct.to_lowercase().starts_with(FORM_TYPE) {
@@ -956,19 +977,12 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             request_with_body(&r, FORM_TYPE, &body.finish())
         }
         "Request.withQuery" => {
-            let n = txt(1);
-            let r = match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
-                Some(all) => {
-                    let kept: Vec<Value> = all
-                        .iter()
-                        .filter(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() != Some(n.as_str()))
-                        .cloned()
-                        .collect();
-                    with(&r, QUERY_ALL, Value::list(kept))
-                }
+            let sent = query_kept(&r).map(|q| query_with(q, txt(1), txt(2)));
+            let r = with_in(&r, "query", &txt(1), &txt(2));
+            Ok(match sent {
+                Some(q) => with(&r, QUERY_SENT, Value::text(q)),
                 None => r,
-            };
-            Ok(with_in(&r, "query", &n, &txt(2)))
+            })
         }
         "Request.withBytes" => (|| {
             check_header("content-type", &txt(1), false)?;
@@ -988,7 +1002,10 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             Some(Value::Obj(f)) => f.keys().map(Value::text).collect(),
             _ => vec![],
         })),
-        "Request.queryAll" => Ok(values_of(&r, "query", QUERY_ALL, &txt(1))),
+        "Request.queryAll" => Ok(match query_kept(&r) {
+            Some(q) => values_of(form_pairs(q), &txt(1)),
+            None => Value::list(lookup(&r, "query", &txt(1)).into_iter().collect()),
+        }),
         "Response.headerNames" => {
             let names: indexmap::IndexSet<String> = headers_read(&r).map(|(k, _)| k).collect();
             Ok(Value::list(names.into_iter().map(Value::text).collect()))
@@ -1061,10 +1078,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             let n = txt(1);
             Ok(Value::opt(form_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
         }
-        "Request.formAll" => {
-            let n = txt(1);
-            Ok(Value::list(form_of(&r).into_iter().filter(|(k, _)| *k == n).map(|(_, v)| Value::text(v)).collect()))
-        }
+        "Request.formAll" => Ok(values_of(form_of(&r), &txt(1))),
         // Set by the server from the proxy header it was told to trust, else the socket's peer; "" in tests.
         "Request.id" => Ok(Value::opt(r.field("id").filter(|v| v.as_str().is_some()).cloned())),
         "Request.clientIp" => Ok(r.field("clientIp").cloned().filter(|v| v.as_str().is_some()).unwrap_or_else(|| Value::text(""))),
@@ -1423,11 +1437,31 @@ mod tests {
     #[test]
     fn the_first_value_of_a_name_wins() {
         let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
-        assert_eq!(search_params("?b=1&a=2&b=3&a=4&c"), pairs(&[("b", "1"), ("a", "2"), ("c", "")]));
+        assert_eq!(texts(&asked("/p?b=1&a=2&b=3&a=4&c"), "query"), pairs(&[("b", "1"), ("a", "2"), ("c", "")]));
         assert_eq!(parse_cookies(Some("b=1; a=\"2\"; b=3; =x; c")), pairs(&[("b", "1"), ("a", "2")]));
-        let get = |path: &str| make_request("GET", path, "", vec![], vec![]);
-        assert!(get("/p?x=1&y=2&x=3").field(QUERY_ALL).is_some());
-        assert!(get("/p?x=1&y=2").field(QUERY_ALL).is_none());
+    }
+
+    fn asked(path: &str) -> Value {
+        make_request("GET", path, "", vec![], vec![])
+    }
+
+    #[test]
+    fn a_query_goes_on_as_it_was_written() {
+        for query in ["a=1&b=2", "a=1&b=2&a=3", "wsdl", "a=b%20c", "a=b+c", "a=10:30,11:30", "a=caf%E9", "a=%C3%A9", "=x", "a==&&b", ""] {
+            assert_eq!(query_sent(&asked(&format!("/p?{query}"))), query);
+        }
+        // Only what the first of each name doesn't say is kept besides.
+        assert_eq!(["/p?x=1&y=a%20b", "/p?x=1&x=2"].map(|path| asked(path).field(QUERY_SENT).is_some()), [false, true]);
+        let put = |path: &str, name: &str| {
+            let r = call("Request.withQuery", &[asked(path), Value::text(name), Value::text("9 9")]).unwrap().ok().unwrap();
+            let values = call("Request.queryAll", &[r.clone(), Value::text(name)]).unwrap().ok().unwrap();
+            assert_eq!(values.as_list().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(), ["9 9"], "{path} {name}");
+            query_sent(&r)
+        };
+        assert_eq!(put("/p", "a"), "a=9%209");
+        assert_eq!(put("/p?a=1&b=2", "a"), "a=9%209&b=2");
+        assert_eq!(put("/p?wsdl&a=1&b=x+y&%61=3&c=4", "a"), "wsdl&a=9%209&b=x+y&c=4");
+        assert_eq!(put("/p?wsdl&b=1&b=2", "a"), "wsdl&b=1&b=2&a=9%209");
     }
 
     #[test]

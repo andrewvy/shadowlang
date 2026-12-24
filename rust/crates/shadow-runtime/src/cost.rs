@@ -244,6 +244,11 @@ fn map(a: &[Value], field: &str) -> usize {
     entries(a, 0, field).saturating_mul(32)
 }
 
+/// The query that a request keeps as it was written, taken apart.
+fn query_kept(a: &[Value]) -> usize {
+    a.first().and_then(|r| r.field("querySent")).and_then(|q| q.as_str()).map_or(0, |q| q.len().saturating_mul(8))
+}
+
 /// A request's cookies, which are one header, taken apart.
 fn cookies(a: &[Value]) -> usize {
     let header = a.first().and_then(|r| r.field("headers")).and_then(|h| h.field("cookie"));
@@ -468,8 +473,8 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withoutHeader" => before(|a| map(a, "headers").saturating_add(copied(text(a, 1)))),
         "Request.withParam" => before(|a| map(a, "params").saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))),
         "Request.withQuery" => before(|a| {
-            let all = entries(a, 0, "queryAll").saturating_mul(64).saturating_add(moved(spelled(a, "queryAll")));
-            map(a, "query").saturating_add(all).saturating_add(copied(text(a, 1))).saturating_add(copied(text(a, 2)))
+            let named = copied(text(a, 1)).saturating_add(copied(text(a, 2))).saturating_mul(2);
+            map(a, "query").saturating_add(query_kept(a)).saturating_add(named)
         }),
         "Request.withFormField" => before(|a| {
             let field = (text(a, 1).len().saturating_add(text(a, 2).len())).saturating_mul(8);
@@ -496,13 +501,10 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.withBytes" => before(|a| map(a, "headers").saturating_add(header_value("", text(a, 1)))),
         "Request.bearer" => after(inside),
         "Request.headerNames" => after(made_texts),
-        "Request.queryAll" => {
-            before(|a| (entries(a, 0, "queryAll").saturating_mul(64)).saturating_add(moved(spelled(a, "queryAll"))).saturating_add(moved(text(a, 1).len())))
+        "Request.queryAll" => before(|a| query_kept(a).saturating_add(moved(text(a, 1).len()))),
+        "Request.decodeQuery" => {
+            before(|a| entries(a, 0, "query").saturating_mul(128).saturating_add(spelled(a, "query")).saturating_add(query_kept(a).saturating_mul(2)))
         }
-        "Request.decodeQuery" => before(|a| {
-            let query = |kept: &str| entries(a, 0, kept).saturating_mul(128).saturating_add(spelled(a, kept));
-            query("query").saturating_add(query("queryAll"))
-        }),
         "Response.ok"
         | "Response.created"
         | "HttpError.badRequest"

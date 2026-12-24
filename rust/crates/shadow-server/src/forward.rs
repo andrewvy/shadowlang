@@ -152,13 +152,9 @@ pub fn request_of(args: &[Value]) -> Forward {
     let req = args.get(1).cloned().unwrap_or_default();
     let text = |k: &str| req.field(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let mut url = format!("{origin}{}", text("path"));
-    let query = pairs(req.field("query"));
+    let query = shadow_runtime::http::query_sent(&req);
     if !query.is_empty() {
-        let mut q = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &query {
-            q.append_pair(k, v);
-        }
-        url = format!("{url}?{}", q.finish());
+        url = format!("{url}?{query}");
     }
     let headers = pairs(req.field("headers")).into_iter().filter(|(k, _)| !hop(&k.to_ascii_lowercase())).collect();
     let method = text("method");

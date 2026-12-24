@@ -79,6 +79,10 @@ fn up.shown(r: Result<Response, HttpFailure>): Text {{
 fn up.read(req: Request): Text / {{Http<up.Site>}} {{
   up.shown(Http.read(up.Site, Request.get("/echo") |> Request.withQuery("q", "a b") |> Request.withHeader("x-a", "1")))
 }}
+fn up.query(req: Request): Text / {{Http<up.Site>}} {{
+  let asked = Request.get("/echo?id=1&id=2&wsdl&at=10:30&x=%E9&to=b%20c");
+  up.shown(Http.read(up.Site, asked)) ++ up.shown(Http.read(up.Site, Request.withQuery(asked, "id", "a b")))
+}}
 fn up.send(req: Request): Text / {{Net<up.Site>}} {{
   up.shown(Http.send(up.Site, Request.post("/echo") |> Request.withJson(up.Note {{ text: "hi" }})))
 }}
@@ -126,6 +130,7 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     let (closed, _held) = web::refusing_port();
     let routes = [
         ("GET /read", "up.read"),
+        ("GET /query", "up.query"),
         ("GET /send", "up.send"),
         ("GET /auth", "up.auth"),
         ("GET /slow", "up.slow"),
@@ -153,8 +158,13 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     };
 
     let read = get("/read").await;
-    assert!(read.starts_with("200 get /echo?q=a+b http/1.1"), "{read}");
+    assert!(read.starts_with("200 get /echo?q=a%20b http/1.1"), "{read}");
     assert!(read.contains("\r\nx-a: 1\r\n"), "{read}");
+
+    // A query goes as the program wrote it, with all that it has under one name.
+    let query = get("/query").await;
+    assert!(query.contains("get /echo?id=1&id=2&wsdl&at=10:30&x=%e9&to=b%20c http/1.1"), "{query}");
+    assert!(query.contains("get /echo?id=a%20b&wsdl&at=10:30&x=%e9&to=b%20c http/1.1"), "{query}");
 
     let send = get("/send").await;
     assert!(send.starts_with("200 post /echo http/1.1"), "{send}");
