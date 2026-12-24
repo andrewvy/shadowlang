@@ -770,6 +770,31 @@ fn app.router(): Router {
 }
 
 #[tokio::test]
+async fn a_trait_is_told_from_the_value_that_it_is_for() {
+    let mut cb = codebase().await;
+    let form = "`Form` is a trait, and a `Form<NewBook>` its impl for `NewBook`, not a `NewBook`";
+    let sent = "a handler gets a form that was sent as `FormBody<NewBook>`, and the `NewBook` is its `value`";
+    let json = "a handler gets JSON that was sent as `Body<NewBook>`, and the `NewBook` is its `value`";
+    for (code, says) in [
+        ("fn add(form: Form<NewBook>): Text { form.title }", [form, sent]),
+        ("fn add(form: Form<NewBook>): Text { form.value.title }", [form, sent]),
+        ("fn add(form: Form<NewBook>): Text { titleOf(form) }", [form, sent]),
+        ("fn add(form: Form<NewBook>): Text { \"\" }\nfn r(): Router { Router.routes([Route.post(\"/books\", add)]) }", [form, sent]),
+        (
+            "fn add(req: Request, form: Form<NewBook>): Text { \"\" }\nfn r(): Router { Router.routes([Route.post(\"/books\", add)]) }",
+            ["parameter 2 is `Form<NewBook>`, which no extractor fills", sent],
+        ),
+        ("fn add(book: Decode<NewBook>): Text { titleOf(book) }", ["`Decode` is a trait", json]),
+        ("fn add(book: Show<NewBook>): Text { book.title }", ["`Show` is a trait", "to take a `NewBook`, write `NewBook`"]),
+    ] {
+        let e = edit_err(&mut cb, &format!("type NewBook = {{ title: Text }}\nfn titleOf(b: NewBook): Text {{ b.title }}\n{code}")).await;
+        assert!(says.iter().all(|s| e.contains(s)), "{code}: {e}");
+    }
+    // What the impl itself has can still be used.
+    assert_eq!(edit(&mut cb, "fn shown(x: Show<Int>): Text { x.show(1) }").await, Ok(false));
+}
+
+#[tokio::test]
 async fn text_interpolation_checks_and_prints_back_as_written() {
     let mut cb = codebase().await;
     let src = r#"

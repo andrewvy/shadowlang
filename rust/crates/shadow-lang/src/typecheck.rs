@@ -2144,6 +2144,11 @@ impl<'e> Checker<'e> {
         if let (Some((fh, fc)), Some((eh, ec))) = (ctx(found), ctx(expected))
             && fh == eh
         {
+            if let Some((instead, note)) = self.of_a_trait(&fc) {
+                help.push(instead);
+                notes.push(note);
+                return (help, notes);
+            }
             let (fs, es) = (self.show(&fc), self.show(&ec));
             if matches!(ec, Type::Unit) {
                 notes.push(format!(
@@ -2917,12 +2922,18 @@ impl<'e> Checker<'e> {
                 let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == name).map(|(_, t)| t.clone()) else {
                     let fields: Vec<String> = td.record.iter().flatten().map(|(n, _)| n.clone()).collect();
                     let ns = name_span.as_deref().map(span_of_node);
-                    let (help, mut notes) = method(self, td.record.as_deref().unwrap_or_default());
-                    if !fields.is_empty() {
-                        notes.insert(0, format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields))));
-                    } else if td.variants.is_some() {
-                        notes.insert(0, format!("{} is a variant type; use `match` to read it", tick(&self.env.type_name(h))));
-                    }
+                    let (help, notes) = match self.of_a_trait(&rt) {
+                        Some((help, note)) => (vec![help], vec![note]),
+                        None => {
+                            let (help, mut notes) = method(self, td.record.as_deref().unwrap_or_default());
+                            if !fields.is_empty() {
+                                notes.insert(0, format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields))));
+                            } else if td.variants.is_some() {
+                                notes.insert(0, format!("{} is a variant type; use `match` to read it", tick(&self.env.type_name(h))));
+                            }
+                            (help, notes)
+                        }
+                    };
                     return Err(self.fail(
                         "S0303",
                         format!("{} has no field {}", tick(&self.env.type_name(h)), tick(name)),
@@ -4871,7 +4882,10 @@ impl<'e> Checker<'e> {
     fn not_a_handler(&self, t: &Type, w: &Want, param: Option<(usize, Type)>) -> CErr {
         let shown = self.show(t);
         let what = if w.via == "Route.with" { "a guard" } else { "a handler" };
-        let in_path = param.as_ref().filter(|(_, p)| matches!(p, Type::Text | Type::Int)).map(|(_, p)| meant::part_of_path(&self.show(p)));
+        let meant = param.as_ref().and_then(|(_, p)| match p {
+            Type::Text | Type::Int => Some(meant::part_of_path(&self.show(p))),
+            _ => self.of_a_trait(p).map(|(help, _)| help),
+        });
         let note = match param {
             Some((i, p)) => format!(
                 "parameter {} is {}, which no extractor fills: a handler's parameters after a guard's value are `Body<T>` (the JSON body), `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or a type with `impl Extract<T> {{ fn extract(req: Request): Result<T, HttpError> {{ ... }} }}`",
@@ -4887,7 +4901,7 @@ impl<'e> Checker<'e> {
             DiagParts::default()
                 .label(format!("{} needs {}", tick(&w.via), tick(&format!("Handler<{shown}>"))))
                 .notes(vec![note])
-                .help(vec![in_path.unwrap_or_else(|| {
+                .help(vec![meant.unwrap_or_else(|| {
                     Help::msg(if w.via == "Route.with" {
                         "name a function such as `fn app.caller(req: Request): Result<Account, HttpError> { ... }`"
                     } else {

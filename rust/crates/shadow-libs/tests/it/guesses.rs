@@ -33,7 +33,7 @@ fn fetch(): Result<Int, HttpError> { Ok(1) }
 fn local.take(n: Int): Int { n }
 "#;
 
-const GIVEN: &str = "t: Text, n: Int, b: Bool, xs: List<Int>, ts: List<Text>, o: Option<Int>, r: Result<Int, Text>, d: Dec, j: Json, m: Map<Text, Int>, u: User, person: User, name: Text, age: Int, c: Cart, i: Id, st: State, day: Date, at: Instant, h: Html, by: Bytes, key: Secret<Text>, req: Request, res: Response, local: Text";
+const GIVEN: &str = "t: Text, n: Int, b: Bool, xs: List<Int>, ts: List<Text>, o: Option<Int>, r: Result<Int, Text>, d: Dec, j: Json, m: Map<Text, Int>, u: User, person: User, name: Text, age: Int, c: Cart, i: Id, st: State, day: Date, at: Instant, h: Html, by: Bytes, key: Secret<Text>, req: Request, res: Response, local: Text, friend: Option<User>, found: Result<User, Text>, all: List<User>";
 
 /// Names that nothing has.
 const NAMES: &[Guess] = &[
@@ -143,6 +143,12 @@ const VALUES: &[Guess] = &[
     ("Text", "u |> .name", "a field is read with a dot: `x.name`", "u.name"),
     ("User", "u.setName(\"Ada\")", "no value changes: `User { ..x, name: .. }` is a copy", "User { ..u, name: \"Ada\" }"),
     ("Cart", "c.setItems([1])", "no value changes: `Cart { items: .. }` is a copy", "Cart { items: [1] }"),
+    // What is in a value has the field.
+    ("Text", "friend.name", "there may be no `User`: `Option.map(x, fn(value) => value.name)` reads it if there is one", ""),
+    ("User", "User { ..friend, age: 1 }", "`Option.map(x, fn(value) => User { ..value, .. })` copies it if there is one", ""),
+    ("Bool / {Db}", "Table.update(users, t, fn(u) => User { ..u, age: 1 })", "`Option.map(x, fn(value) => User { ..value, .. })`", ""),
+    ("Text", "found.name", "and `match x { Ok(value) => .., Err(why) => .. }` looks at both cases", ""),
+    ("List<Text>", "all.name", "each item has one: `List.map(xs, fn(x) => x.name)`", ""),
     // What every value has elsewhere.
     ("User", "u.clone()", "so none has to be copied", "u"),
     ("Bool", "!u.equals(u)", "two values are compared with `==`", "!(u == u)"),

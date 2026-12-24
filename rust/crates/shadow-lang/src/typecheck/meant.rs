@@ -213,6 +213,23 @@ impl<'e> Checker<'e> {
         way
     }
 
+    /// For what a trait is the type of, as in `fn add(form: Form<NewBook>)`: what to write instead,
+    /// and what it is. None: the type is no trait's.
+    pub(super) fn of_a_trait(&self, t: &Type) -> Option<(Help, String)> {
+        let Type::Named { h, args: Some(args) } = self.known(t) else { return None };
+        let [of] = args.as_slice() else { return None };
+        if !self.type_def(h).ok()?.trait_ {
+            return None;
+        }
+        let (name, of) = (self.env.type_name(h), self.show(of));
+        let help = match h.as_str() {
+            "Form" => format!("a handler gets a form that was sent as `FormBody<{of}>`, and the `{of}` is its `value`"),
+            "Decode" => format!("a handler gets JSON that was sent as `Body<{of}>`, and the `{of}` is its `value`"),
+            _ => format!("to take a `{of}`, write `{of}`"),
+        };
+        Some((Help::msg(help), format!("`{name}` is a trait, and a `{name}<{of}>` its impl for `{of}`, not a `{of}`")))
+    }
+
     /// What `x.name` means at `at`, where `x` is an `of`, which has no such field: words, with an
     /// edit if it is clear, and notes.
     pub(super) fn method(&self, of: &Type, fields: &[(String, Type)], name: &str, at: &NodeSpan, call: Option<Call>) -> (Vec<Help>, Vec<String>) {
@@ -240,6 +257,7 @@ impl<'e> Checker<'e> {
             Some(Meant::Written(how)) => (vec![Help::msg(how)], vec![]),
             _ if let Some(help) = self.like_a_field(of, fields, name, at, call) => (vec![help], vec![]),
             _ if let Some(help) = self.of_any_value(of, name, at, call) => (vec![help], vec![]),
+            _ if let Some(help) = self.of_what_it_holds(of, name, at, call) => (vec![help], vec![]),
             // What JSON has inside is known only to the program that runs.
             _ if module == "Json" => {
                 let edits = at.inner.zip(at.name).filter(|_| call.is_none()).and_then(|(x, field)| {
@@ -320,6 +338,34 @@ impl<'e> Checker<'e> {
             }
             _ => None,
         }
+    }
+
+    /// `x.name` for something with a `User` in it, or with several, where that is what has a `name`.
+    /// A copy, `User { ..x, age: 1 }`, reads fields too, and `at` has no name then.
+    fn of_what_it_holds(&self, of: &Type, name: &str, at: &NodeSpan, call: Option<Call>) -> Option<Help> {
+        let has = |t: &Type| {
+            let Type::Named { h, .. } = self.known(t) else { return None };
+            let fields = self.type_def(h).ok().filter(|t| t.opaque.is_none() && !t.trait_)?.record.clone()?;
+            fields.iter().any(|(f, _)| f == name).then(|| self.show(t))
+        };
+        let of = self.known(of);
+        let (cases, inside) = match of {
+            _ if call.is_some() => return None,
+            Type::List { a } => {
+                has(a)?;
+                return at.name.map(|_| Help::msg(format!("each item has one: `List.map(xs, fn(x) => x.{name})`")));
+            }
+            Type::Option { a } => (("Option", "Some(value)", "None"), has(a)?),
+            _ => (("Result", "Ok(value)", "Err(why)"), has(&result_of(of)?[0])?),
+        };
+        let (kind, some, none) = cases;
+        let (does, how) = match at.name {
+            Some(_) => ("reads it", format!("value.{name}")),
+            None => ("copies it", format!("{inside} {{ ..value, .. }}")),
+        };
+        Some(Help::msg(format!(
+            "there may be no `{inside}`: `{kind}.map(x, fn(value) => {how})` {does} if there is one, and `match x {{ {some} => .., {none} => .. }}` looks at both cases"
+        )))
     }
 
     /// Has a `t` no `impl ToText`?
@@ -828,6 +874,9 @@ impl<'e> Checker<'e> {
     /// How a `found` becomes an `expected`, if there is one usual way.
     fn turn(&self, found: &Type, expected: &Type, x: &Expectation) -> Option<Turn> {
         let (found, expected) = (self.known(found), self.known(expected));
+        if let Some((help, note)) = self.of_a_trait(found) {
+            return Some(Turn::words(help.message).note(note));
+        }
         if let Some([ok, err]) = result_of(expected) {
             return match result_of(found) {
                 Some([had, its]) if self.goes_with(ok, had) => {
