@@ -1294,39 +1294,26 @@ pub fn js_key_order(j: serde_json::Value) -> serde_json::Value {
     use serde_json::Value as J;
     match j {
         J::Array(xs) => J::Array(xs.into_iter().map(js_key_order).collect()),
-        J::Object(m) => {
-            let index = |k: &str| -> Option<u32> {
-                if k == "0" || (!k.starts_with('0') && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-                    k.parse::<u32>().ok().filter(|&n| n != u32::MAX)
-                } else {
-                    None
-                }
-            };
-            let mut ints: Vec<(u32, String, J)> = Vec::new();
-            let mut rest = serde_json::Map::new();
-            for (k, x) in m {
-                match index(&k) {
-                    Some(n) => ints.push((n, k, js_key_order(x))),
-                    None => {
-                        rest.insert(k, js_key_order(x));
-                    }
-                }
-            }
-            if ints.is_empty() {
-                return J::Object(rest);
-            }
-            ints.sort_by_key(|x| x.0);
-            let mut out = serde_json::Map::new();
-            for (_, k, x) in ints {
-                out.insert(k, x);
-            }
-            for (k, x) in rest {
-                out.insert(k, x);
-            }
-            J::Object(out)
-        }
-        other => other,
+        J::Object(m) => J::Object(in_js_order(m.into_iter().map(|(k, x)| (k, js_key_order(x))).collect())),
+        j => j,
     }
+}
+
+/// An object with its own keys in the order of [`js_key_order`].
+pub(crate) fn in_js_order(m: serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+    let index = |k: &str| -> Option<u32> {
+        if k == "0" || (!k.starts_with('0') && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+            k.parse::<u32>().ok().filter(|&n| n != u32::MAX)
+        } else {
+            None
+        }
+    };
+    if m.keys().all(|k| index(k).is_none()) {
+        return m;
+    }
+    let (mut ints, rest): (Vec<_>, Vec<_>) = m.into_iter().partition(|(k, _)| index(k).is_some());
+    ints.sort_by_key(|(k, _)| index(k));
+    ints.into_iter().chain(rest).collect()
 }
 
 // ---------- size ----------

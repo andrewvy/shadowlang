@@ -8,15 +8,15 @@ use crate::html::{is_page_policy, page_headers};
 use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
 use shadow_core::text::counted;
 use shadow_lang::core::{in_options, is_builtin_typedef};
 use shadow_lang::lexer::EARLY_LINKS;
+use std::cell::Cell;
 use std::collections::HashSet;
-
-/// Request bodies larger than this are refused with 413 before any code runs.
-pub const MAX_BODY: usize = 1024 * 1024;
+use std::fmt;
 
 const RESERVED_HEADERS: &[&str] = &[
     "content-length",
@@ -272,12 +272,12 @@ fn bearer(r: &Value) -> Option<String> {
 }
 
 /// A request's JSON body for `Request.decode`, or the 400 that says why there is none.
-pub(crate) fn body_json(r: &Value) -> Result<serde_json::Value, Value> {
+pub(crate) fn body_json(r: &Value) -> R<Result<serde_json::Value, Value>> {
     let body = r.field("body").and_then(|b| b.as_str()).unwrap_or_default();
     if js_trim(body).is_empty() {
-        return Err(http_error(400, "the request has no body: send a JSON object"));
+        return Ok(Err(http_error(400, "the request has no body: send a JSON object")));
     }
-    parse_json(body).ok_or_else(|| http_error(400, "the body is not valid JSON"))
+    Ok(parse_json(body)?.ok_or_else(|| http_error(400, "the body is not valid JSON")))
 }
 
 /// A request's query as a typed one reads it (`by_name`).
@@ -519,11 +519,95 @@ fn json_text(j: &Value) -> String {
     if let Value::Json(j) = j { stringify(j) } else { String::new() }
 }
 
-pub fn parse_json(text: &str) -> Option<serde_json::Value> {
-    if utf16_len(text) > MAX_BODY {
-        return None;
+/// `text` as JSON, if it is JSON. A value can take 36 times the memory of its text (`[0,0,0]`) and
+/// more, so this stops as soon as the run holds more than it may, not only at its next step.
+pub fn parse_json(text: &str) -> R<Option<serde_json::Value>> {
+    let over = Cell::new(false);
+    let mut from = serde_json::Deserializer::from_str(text);
+    let read = ReadJson { over: &over }.deserialize(&mut from).and_then(|j| from.end().map(|()| j));
+    if over.get() {
+        return fail("limit", "reading the JSON took more memory than the run may hold");
     }
-    serde_json::from_str::<serde_json::Value>(text).ok().map(js_key_order)
+    Ok(read.ok())
+}
+
+/// Reads JSON as `serde_json::Value` does, with the names of an object in `JSON.parse`'s order.
+#[derive(Clone, Copy)]
+struct ReadJson<'a> {
+    /// Set once the run holds more than it may.
+    over: &'a Cell<bool>,
+}
+
+impl ReadJson<'_> {
+    fn check_memory<E: serde::de::Error>(self) -> Result<(), E> {
+        if crate::memory::over() {
+            self.over.set(true);
+            return Err(E::custom("too much memory"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ReadJson<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Self::Value, D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ReadJson<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Self::Value, E> {
+        Ok(b.into())
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<Self::Value, E> {
+        Ok(n.into())
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(s.into())
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Self::Value, E> {
+        Ok(s.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(j) = items.next_element_seed(self)? {
+            list.push(j);
+            self.check_memory()?;
+        }
+        Ok(list.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            object.insert(name, fields.next_value_seed(self)?);
+            self.check_memory()?;
+        }
+        Ok(in_js_order(object).into())
+    }
 }
 
 /// Cookies sent with a request, by name (the first of a name wins).
@@ -1051,7 +1135,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.query" => Ok(Value::opt(lookup(&r, "query", &txt(1)))),
         "Request.header" => Ok(Value::opt(lookup(&r, "headers", &txt(1).to_lowercase()))),
         "Request.body" => Ok(r.field("body").cloned().unwrap_or_default()),
-        "Request.json" => Ok(Value::opt(parse_json(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()).map(Value::json))),
+        "Request.json" => parse_json(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()).map(|j| Value::opt(j.map(Value::json))),
         "Request.cookie" => {
             let c = parse_cookies(lookup(&r, "headers", "cookie").as_ref().and_then(|v| v.as_str()));
             let n = txt(1);
@@ -1178,7 +1262,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             other => fail("runtime", format!("Sub.every waits at least 1000 ms, not {}", crate::structural::js_string(&other))),
         },
 
-        "Json.parse" => Ok(Value::opt(parse_json(&txt(0)).map(Value::json))),
+        "Json.parse" => parse_json(&txt(0)).map(|j| Value::opt(j.map(Value::json))),
         "Json.object" => json_object(&arg(0), &arg(1)),
         "Json.get" => Ok(Value::opt(match j(0) {
             serde_json::Value::Object(o) => o.get(&txt(1)).cloned().map(Value::json),

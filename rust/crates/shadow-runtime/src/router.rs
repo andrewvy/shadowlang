@@ -485,7 +485,7 @@ fn extract_one(rt: &Runtime, t: &Type, dict: Option<&Value>, req: &Value, i: usi
         crate::receive::whole_body(&format!("a parameter of type {w}<..>"), req)?;
     }
     match wrapper(t) {
-        Some("Body") => match crate::http::body_json(req) {
+        Some("Body") => match crate::http::body_json(req)? {
             Ok(j) => decoded(rt, "decode", j, ""),
             Err(e) => Ok(Err(e)),
         },
