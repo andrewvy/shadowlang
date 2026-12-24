@@ -1463,7 +1463,7 @@ impl Codebase {
         }
         self.check_met(&before, &ns, &applied, &moved.held).await?;
         self.bring_friends(&before, &mut ns, &applied, &lists).await?;
-        let quiet = !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await?;
+        let quiet = !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&before, &ns, &applied, &came).await?;
         if quiet && !came.calls.keys().filter_map(|n| ns.get(n)).any(|h| self.points_at_others(h)) {
             return Ok((ns, vec![]));
         }

@@ -247,6 +247,24 @@ async fn one_side_took_it_away() {
     }
 }
 
+/// Code goes by the impl again that somebody kept, on the branch that had taken it away as well.
+#[tokio::test]
+async fn code_goes_by_an_impl_that_comes_back() {
+    let shows = |is: &str| format!("impl Show<Key> {{\n  fn show(k: Key): Text {{\n    \"{is}\"\n  }}\n}}\n");
+    let base = format!("type Key = {{ name: Text, pin: Int }}\n{}fn line(k: Key): Text {{ Show.show(k) }}", shows("a key"));
+    for deletes in ["main", "feature"] {
+        let mut cb = two(&base, "fn a(): Int { 1 }", "fn b(): Int { 2 }").await;
+        let changes = if deletes == "main" { "feature" } else { "main" };
+        edit(&mut cb, changes, &shows("the key")).await;
+        let line = names(&mut cb, changes).await["line"].clone();
+        let gone = EditRequest { deletes: vec!["Show.Key".into()], author: format!("human:{deletes}"), intent: "No impl".into(), ..Default::default() };
+        cb.edit(deletes, &gone).await.unwrap();
+        assert_ne!(names(&mut cb, deletes).await["line"], line, "it goes by what the type is made of");
+        settled(&mut cb, vec![vec![Say::Side(usize::from(changes == "feature"))]]).await;
+        assert_eq!(names(&mut cb, "main").await["line"], line, "{deletes}");
+    }
+}
+
 #[tokio::test]
 async fn what_is_still_used_stays() {
     // main doesn't need `price` any more, and the branch has more that does.
