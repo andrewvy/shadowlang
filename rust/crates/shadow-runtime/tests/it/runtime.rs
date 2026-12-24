@@ -14,6 +14,7 @@
 //!   with the JSON error body (`{"error": {"code", "message"}}`, as `Response.error` does), where
 //!   the corpus has plain text (ERROR_HELPERS below).
 //! - `Live.app` answers with the headers of a page (page_headers below).
+//! - A `location` is sent as an address, with what it can't have encoded (encoded_address below).
 //!
 //! A third is counted too: std definitions with a jet (src/jets.rs) run natively and charge
 //! less fuel, so a call whose definition runs out of fuel may finish. Such a call must still
@@ -103,6 +104,16 @@ fn whole_cookies(want: &J, got: &J) -> bool {
         }
         json_errors(want, &got)
     })
+}
+
+/// Is `got` `want` but for a `location` that is encoded now?
+fn encoded_address(want: &J, got: &J) -> bool {
+    let mut got = got.clone();
+    let headers = got.pointer_mut("/result/headers").and_then(J::as_array_mut);
+    let Some(location) = headers.and_then(|hs| hs.iter_mut().find(|h| h[0] == "location")) else { return false };
+    let sent = location[1].as_str().unwrap_or_default().to_string();
+    location[1] = json!(percent_encoding::percent_decode_str(&sent).decode_utf8_lossy());
+    sent.is_ascii() && got == *want
 }
 
 /// Without the reads of a row just before it is swapped: each `Table.update` starts with one,
@@ -197,7 +208,7 @@ fn runtime_matches_the_corpus() {
             int_overflow += 1;
             continue;
         }
-        if &got != c && (json_errors(c, &got) || page_headers(c, &got) || whole_cookies(c, &got)) {
+        if &got != c && (json_errors(c, &got) || page_headers(c, &got) || whole_cookies(c, &got) || encoded_address(c, &got)) {
             known += 1;
             continue;
         }
