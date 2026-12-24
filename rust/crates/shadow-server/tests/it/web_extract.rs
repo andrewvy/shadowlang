@@ -131,6 +131,33 @@ async fn a_body_that_is_not_a_form_is_refused_as_one() {
     srv.stop().await;
 }
 
+const IMPORT: &str = r#"
+type Row = { name: Text }
+type Import = { rows: List<Row> }
+fn im.typed(b: Body<Import>): Text { "${List.length(b.value.rows)} rows" }
+fn im.json(req: Request): Text {
+  match Option.andThen(Option.andThen(Request.json(req), fn(j) => Json.get(j, "rows")), Json.list) {
+    Some(rows) => "${List.length(rows)} rows",
+    None => "no rows",
+  }
+}
+fn im.router(): Router { Router.limit(Router.routes([Route.post("/typed", im.typed), Route.post("/json", im.json)]), Limits { body: 4194304 }) }
+"#;
+
+/// JSON is as large as the body that brings it may be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_is_read_up_to_the_limit_of_its_route() {
+    let (srv, _dir) = web::serve_app(IMPORT, &[("ROUTER", "im.router")], web::local()).await;
+    let c = reqwest::Client::new();
+    let sent = |n: usize| format!(r#"{{ "rows": [{}] }}"#, vec![format!(r#"{{ "name": "{}" }}"#, "x".repeat(1000)); n].join(","));
+    for path in ["/typed", "/json"] {
+        let post = |body: String| c.post(format!("http://{}{path}", srv.addr)).body(body).send();
+        assert_eq!(parts(post(sent(3000)).await.unwrap()).await, (200, json!("3000 rows")), "{path}");
+        assert_eq!(post(sent(5000)).await.unwrap().status().as_u16(), 413, "{path}");
+    }
+    srv.stop().await;
+}
+
 const OWN_FORMS: &str = r#"
 type Range = { from: Int, to: Int }
 impl Form<Range> {
