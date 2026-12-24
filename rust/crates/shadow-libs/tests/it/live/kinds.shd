@@ -59,6 +59,26 @@ fn asks(): Text {
   ), "; ")
 }
 
+type Several = { #[default([4])] ns: List<Int>, ts: List<Text>, bs: List<Bool>, kinds: List<Kind>, evens: List<Even>, words: List<Word>, spans: List<Agreed>, one: Option<Int>, #[default("d")] t: Text, sure: Bool }
+
+/// A name may be sent several times. A list has all of them, and any other field takes one.
+fn several(): Text {
+  let names = ["ns", "ts", "bs", "kinds", "evens", "words", "spans", "one", "t", "sure"];
+  let each = fn(j: Json) => Json.object(names, List.map(names, fn(_n: Text) => j));
+  let texts = [
+    [], ["1"], ["1", "2"], ["", " ", "4"], ["yes", "no", ""], ["New", " Used ", "", "Used"], ["4", " 6\n", "7", "x"], ["", ""], List.map(List.range(0, 25), fn(i: Int) => "${i} a"),
+  ];
+  let parsed = [
+    "{}", "{\"ns\": \"5\", \"ts\": \"\", \"one\": \"6\", \"sure\": \"on\"}", "{\"ns\": \" \", \"ts\": \" \", \"kinds\": \"\"}", "{\"ns\": [\"1\", 2, null, [\"3\"]], \"ts\": 7, \"t\": [\"a\"], \"one\": [], \"sure\": [true]}",
+    "{\"one\": [\"1\", \"1\"], \"t\": [\"a\", \"b\", \"c\"], \"sure\": [\"off\", \"on\"]}",
+  ];
+  let all = List.concat(List.map(texts, fn(ts: List<Text>) => each(Json.from(ts))), List.map(parsed, fn(t: Text) => Option.withDefault(Json.parse(t), Json.from("no JSON"))));
+  Text.join(List.map(all, fn(j: Json) => {
+    let read: Result<Several, Text> = Form.fromForm(j);
+    match read { Ok(x) => Json.encode(x), Err(why) => why }
+  }), "; ")
+}
+
 /// A form's fields come as a record of texts, but any `Json` can be read as one.
 fn forms(): Text {
   let sent = fn(n: Text, t: Text, o: Text, p: Text, b: Text) => Json.object(["n", "t", "o", "p", "b"], List.map([n, t, o, p, b], fn(x) => Json.from(x)));
@@ -127,7 +147,7 @@ fn show(r: Row): Text {
 
 fn k.init(rows: List<Row>): Model { Model { rows, there: false } }
 fn k.update(m: Model, msg: Msg): Model { match msg { Go => Model { there: true, ..m } } }
-fn k.view(m: Model): Html<Msg> { <section><button id="go" on:click={Go}>go</button><ul>{List.map(m.rows, fn(r: Row) => <li>{if m.there { show(r) } else { "" }}</li>)}</ul><p>{if m.there { forms() ++ asks() ++ decoded() } else { "" }}</p></section> }
+fn k.view(m: Model): Html<Msg> { <section><button id="go" on:click={Go}>go</button><ul>{List.map(m.rows, fn(r: Row) => <li>{if m.there { show(r) } else { "" }}</li>)}</ul><p>{if m.there { forms() ++ asks() ++ several() ++ decoded() } else { "" }}</p></section> }
 
-fn t.page(_n: Int): Html { Html.page("k", <main>{Island.of(k.init, k.update, k.view, rows())}<ul>{List.map(rows(), fn(r: Row) => <li>{show(r)}</li>)}</ul><p>{forms() ++ asks() ++ decoded()}</p></main>) }
+fn t.page(_n: Int): Html { Html.page("k", <main>{Island.of(k.init, k.update, k.view, rows())}<ul>{List.map(rows(), fn(r: Row) => <li>{show(r)}</li>)}</ul><p>{forms() ++ asks() ++ several() ++ decoded()}</p></main>) }
 fn t.whole(n: Int): Text { Html.render(t.page(n)) }

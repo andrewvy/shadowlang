@@ -653,13 +653,16 @@ impl LiveSession {
     }
 }
 
-/// A submitted form as the browser sends it: field name to text.
+/// A submitted form as the browser sends it: field name to text, or to a list of texts where the
+/// form has several of that name.
 fn form_fields(x: Option<&J>) -> Option<serde_json::Map<String, J>> {
     let Some(J::Object(o)) = x else { return None };
     let mut size = 0;
     for (k, v) in o {
-        let J::String(s) = v else { return None };
-        size += utf16_len(k) + utf16_len(s);
+        size += utf16_len(k);
+        for one in v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice) {
+            size += utf16_len(one.as_str()?);
+        }
         if size > MAX_EVENT_TEXT {
             return None;
         }

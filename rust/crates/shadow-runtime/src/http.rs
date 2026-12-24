@@ -280,15 +280,28 @@ pub(crate) fn body_json(r: &Value) -> Result<serde_json::Value, Value> {
     parse_json(body).ok_or_else(|| http_error(400, "the body is not valid JSON"))
 }
 
-/// A request's query parameters as a JSON object of texts, for `Request.decodeQuery`.
+/// A request's query as a typed one reads it (`by_name`).
 pub(crate) fn query_json(r: &Value) -> serde_json::Value {
+    let mut m = by_name(texts(r, "query"));
+    m.extend(by_name(pairs_kept(r, QUERY_ALL).unwrap_or_default()));
+    serde_json::Value::Object(m)
+}
+
+/// The fields of a query, a path or a form as a typed one reads them: under each name the text
+/// that was sent, or a list of them if there were several.
+pub(crate) fn by_name(sent: Vec<(String, String)>) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::{Value as J, map::Entry};
     let mut m = serde_json::Map::new();
-    if let Some(Value::Obj(f)) = r.field("query") {
-        for (k, v) in f.iter() {
-            m.insert(k.to_string(), serde_json::Value::String(v.as_str().unwrap_or_default().to_string()));
+    for (k, v) in sent {
+        match m.entry(k) {
+            Entry::Vacant(e) => drop(e.insert(J::String(v))),
+            Entry::Occupied(mut e) => match e.get_mut() {
+                J::Array(all) => all.push(J::String(v)),
+                one => *one = J::Array(vec![one.take(), J::String(v)]),
+            },
         }
     }
-    serde_json::Value::Object(m)
+    m
 }
 
 fn text_map(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
@@ -299,10 +312,14 @@ fn text_map(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
     Value::obj(f)
 }
 
+/// The fields of a query or an urlencoded form, in order.
+fn form_pairs(s: &str) -> Vec<(String, String)> {
+    url::form_urlencoded::parse(s.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+}
+
 /// `new URLSearchParams(s)`: the first value of each name wins.
 fn search_params(s: &str) -> Vec<(String, String)> {
-    let s = s.strip_prefix('?').unwrap_or(s);
-    first_of_each(url::form_urlencoded::parse(s.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())))
+    first_of_each(form_pairs(s.strip_prefix('?').unwrap_or(s)).into_iter())
 }
 
 /// The pairs whose name has not come before, in order. A caller sends any number of names, so
@@ -310,6 +327,38 @@ fn search_params(s: &str) -> Vec<(String, String)> {
 fn first_of_each(pairs: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     pairs.filter(|(k, _)| seen.insert(k.clone())).collect()
+}
+
+/// Whether a name comes more than once.
+fn repeats(pairs: &[(String, String)]) -> bool {
+    let mut seen = HashSet::new();
+    pairs.iter().any(|(k, _)| !seen.insert(k.as_str()))
+}
+
+/// The pairs of a query or a form that a request keeps whole (`QUERY_ALL`, `FORM_ALL`).
+fn all_pairs(pairs: &[(String, String)]) -> Value {
+    Value::list(pairs.iter().map(|(k, v)| pair(k, v)).collect())
+}
+
+fn pairs_kept(r: &Value, all: &str) -> Option<Vec<(String, String)>> {
+    let pairs = r.field(all)?.as_list()?.iter().filter_map(|kv| kv.as_list());
+    let text = |x: Option<&Value>| x.and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    Some(pairs.map(|kv| (text(kv.first()), text(kv.get(1)))).collect())
+}
+
+/// Every value that a request has under a name, in order. `first` holds the first of each name.
+fn values_of(r: &Value, first: &str, all: &str, name: &str) -> Value {
+    let kept = r.field(all).and_then(|l| l.as_list()).unwrap_or_default().iter().filter_map(|kv| kv.as_list());
+    let some: Vec<Value> = kept.filter(|kv| kv.first().and_then(|k| k.as_str()) == Some(name)).filter_map(|kv| kv.get(1).cloned()).collect();
+    Value::list(if some.is_empty() { lookup(r, first, name).into_iter().collect() } else { some })
+}
+
+/// Puts the fields of a multipart form, in the order that they were sent, in its request.
+pub fn keep_form(request: &mut Fields, sent: Vec<(String, String)>) {
+    if repeats(&sent) {
+        request.insert(FORM_ALL.into(), all_pairs(&sent));
+    }
+    request.insert("form".into(), text_map(first_of_each(sent.into_iter())));
 }
 
 /// The path and the query of what a client asks for, as browsers read an address: `.` and `..` are
@@ -327,9 +376,7 @@ pub fn path_and_query(asked: &str) -> (String, Option<String>) {
 pub fn make_request(method: &str, asked: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
     let (path, query) = path_and_query(asked);
     let query = query.unwrap_or_default();
-    let all: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let mut seen = HashSet::new();
-    let repeated = all.iter().any(|(k, _)| !seen.insert(k.as_str()));
+    let all = form_pairs(&query);
     let mut f = Fields::new();
     f.insert("$".into(), Value::text("req"));
     f.insert("method".into(), Value::text(method.to_uppercase()));
@@ -338,15 +385,16 @@ pub fn make_request(method: &str, asked: &str, body: &str, headers: Vec<(String,
     f.insert("query".into(), text_map(search_params(&query)));
     f.insert("headers".into(), text_map(headers));
     f.insert("body".into(), Value::text(body));
-    // Every value of a name that appears more than once, for Request.queryAll.
-    if repeated {
-        f.insert(QUERY_ALL.into(), Value::list(all.iter().map(|(k, v)| pair(k, v)).collect()));
+    if repeats(&all) {
+        f.insert(QUERY_ALL.into(), all_pairs(&all));
     }
     Value::obj(f)
 }
 
-/// A request's field holding every query pair, kept only when a name appears more than once.
+/// A request's fields holding every pair of its query, and of its multipart form, kept only when a
+/// name appears more than once.
 const QUERY_ALL: &str = "queryAll";
+pub(crate) const FORM_ALL: &str = "formAll";
 
 /// A request's or response's field holding a body that is bytes, not text.
 pub const BODY_BYTES: &str = "bytes";
@@ -642,6 +690,12 @@ fn without_in(r: &Value, m: &str, k: &str) -> Value {
     with(r, m, Value::obj(inner))
 }
 
+/// The names and texts of one of a request's maps.
+pub(crate) fn texts(r: &Value, m: &str) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if let Some(Value::Obj(f)) = r.field(m) { f.iter().map(|(k, v)| (k.to_string(), text(v))).collect() } else { vec![] }
+}
+
 pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
     match r.field(m) {
         Some(Value::Obj(f)) => f.get(k).cloned(),
@@ -649,15 +703,16 @@ pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
     }
 }
 
-/// Form fields: from a multipart body (set by the server), or parsed from a urlencoded body. None
-/// if the request has a body that isn't sent as a form. Without a body it is a form with no fields.
+/// Every field of a form, in order: from a multipart body (set by the server), or parsed from a
+/// urlencoded body. None if the request has a body that isn't sent as a form. Without a body it is
+/// a form with no fields.
 pub(crate) fn sent_form(r: &Value) -> Option<Vec<(String, String)>> {
-    if let Some(Value::Obj(f)) = r.field("form") {
-        return Some(f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect());
+    if let Some(Value::Obj(_)) = r.field("form") {
+        return Some(pairs_kept(r, FORM_ALL).unwrap_or_else(|| texts(r, "form")));
     }
     let ct = lookup(r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     if ct.to_lowercase().starts_with(FORM_TYPE) {
-        return Some(search_params(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()));
+        return Some(form_pairs(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()));
     }
     let has_body = match r.field(BODY_BYTES) {
         Some(Value::Bytes(b)) => !b.is_empty(),
@@ -825,11 +880,12 @@ const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 pub const MAX_TIMEOUT_MS: i64 = 600_000;
 
 /// What reads or adds to a request's whole body: not of a request whose body is still to come.
-const NEEDS_BODY: [&str; 9] = [
+const NEEDS_BODY: [&str; 10] = [
     "Request.body",
     "Request.bodyBytes",
     "Request.json",
     "Request.form",
+    "Request.formAll",
     "Request.files",
     "Request.file",
     "Request.fileBytes",
@@ -932,24 +988,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             Some(Value::Obj(f)) => f.keys().map(Value::text).collect(),
             _ => vec![],
         })),
-        "Request.queryAll" => {
-            let n = txt(1);
-            Ok(Value::list(match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
-                Some(all)
-                    if all
-                        .iter()
-                        .any(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() == Some(n.as_str())) =>
-                {
-                    all.iter()
-                        .filter_map(|kv| {
-                            let kv = kv.as_list()?;
-                            (kv.first()?.as_str()? == n).then(|| kv.get(1).cloned().unwrap_or_default())
-                        })
-                        .collect()
-                }
-                _ => lookup(&r, "query", &n).into_iter().collect(),
-            }))
-        }
+        "Request.queryAll" => Ok(values_of(&r, "query", QUERY_ALL, &txt(1))),
         "Response.headerNames" => {
             let names: indexmap::IndexSet<String> = headers_read(&r).map(|(k, _)| k).collect();
             Ok(Value::list(names.into_iter().map(Value::text).collect()))
@@ -1021,6 +1060,10 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.form" => {
             let n = txt(1);
             Ok(Value::opt(form_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+        }
+        "Request.formAll" => {
+            let n = txt(1);
+            Ok(Value::list(form_of(&r).into_iter().filter(|(k, _)| *k == n).map(|(_, v)| Value::text(v)).collect()))
         }
         // Set by the server from the proxy header it was told to trust, else the socket's peer; "" in tests.
         "Request.id" => Ok(Value::opt(r.field("id").filter(|v| v.as_str().is_some()).cloned())),

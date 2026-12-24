@@ -149,7 +149,7 @@ pub struct Multipart {
     pub files: Vec<Upload>,
 }
 
-/// A multipart/form-data body: text fields (first of a name wins, 64 KiB each) and files.
+/// A multipart/form-data body: text fields (64 KiB each) and files.
 pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
     let mut form = Form::new(content_type)?;
     let mut events = vec![];
@@ -161,7 +161,7 @@ pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
     let mut bytes = vec![];
     for e in events {
         match e {
-            Event::Field { name, value: Some(value) } if !out.fields.iter().any(|(k, _)| *k == name) => out.fields.push((name, value)),
+            Event::Field { name, value: Some(value) } => out.fields.push((name, value)),
             Event::Field { .. } => {}
             Event::FileStart { field, filename, content_type } => {
                 out.files.push(Upload { field, filename, content_type, size: 0, sha256: String::new(), bytes: Default::default() });

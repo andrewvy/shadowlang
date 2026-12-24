@@ -632,8 +632,8 @@ fn formOf(t: Json, d: List<Json>, w: World): Text / {Fail<Text>} {
   "[" ++ Text.join(List.map(items(declared(w, t), "record"), fn(f: Json) => {
     let name = Option.withDefault(textAt(f, 0), "");
     let x = fieldType(w, t, name);
-    let blank = match head(x) { "Option" => "2", "Text" => "0", "Bool" => "0", _ => "1" };
-    let one = if blank == "2" { within(x) } else { x };
+    let blank = match head(x) { "List" => "3", "Option" => "2", "Text" => "0", "Bool" => "0", _ => "1" };
+    let one = if blank == "2" || blank == "3" { within(x) } else { x };
     let read = match head(one) {
       "Text" => "t=>t",
       "Int" => mark(w, "sentInt"),

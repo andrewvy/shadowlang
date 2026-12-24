@@ -4742,12 +4742,14 @@ impl<'e> Checker<'e> {
 
     /// Form from a record's structure. A field is a Text, an Int or a Bool, or of a type that
     /// `Decode` reads from one of these: by an impl of its own, or by the names of its constructors
-    /// if none takes an argument. Each may be in an Option.
+    /// if none takes an argument. Each may be in an Option, or in a List of all that is sent under
+    /// its name. A path has one text for each.
     fn form_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
         let shown = self.show(t);
         // Request.decodeQuery reads a query string the way on:submit reads a form.
-        let query = w.via == "Request.decodeQuery" || w.via.starts_with("Query<") || w.via.starts_with("Path<");
-        let reads = if w.via.starts_with("Path<") {
+        let path = w.via.starts_with("Path<");
+        let query = w.via == "Request.decodeQuery" || w.via.starts_with("Query<") || path;
+        let reads = if path {
             "`Path<T>` reads the route's `:name` parameters into a record"
         } else if query {
             "`Request.decodeQuery` and `Query<T>` read the query string's parameters into a record"
@@ -4760,7 +4762,8 @@ impl<'e> Checker<'e> {
             } else {
                 "form field, as in `type NoteForm = { title: Text, priority: Int }`"
             };
-            let types = "a Text, an Int, a Bool, a type whose constructors take no arguments, one with an `impl Decode` such as `std.Date`, or an Option of one of these";
+            let one = "a Text, an Int, a Bool, a type whose constructors take no arguments, one with an `impl Decode` such as `std.Date`";
+            let types = format!("{one}, or an Option{} of one of these", if path { "" } else { " or a List" });
             c.fail(
                 "S0321",
                 format!("{} has no {}", tick(&shown), tick("Form")),
@@ -4780,7 +4783,11 @@ impl<'e> Checker<'e> {
         let (mut own, mut bad, mut closed) = (vec![], vec![], None);
         for (n, ft) in &rec {
             let ft = self.zonk(ft);
-            let one = if let Type::Option { a } = &ft { a } else { &ft };
+            let one = match &ft {
+                Type::Option { a } => a,
+                Type::List { a } if !path => a,
+                _ => &ft,
+            };
             let fits = match one {
                 Type::Text | Type::Int | Type::Bool => true,
                 Type::Named { .. } if self.own_impl("Decode", one, w)?.is_some() => {

@@ -169,6 +169,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Request.bodyBytes",
         "Request.headerNames",
         "Request.queryAll",
+        "Request.formAll",
         "Request.file",
         "Request.fileBytes",
         // Request bodies read as they arrive.

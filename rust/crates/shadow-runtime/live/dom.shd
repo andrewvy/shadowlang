@@ -6,6 +6,20 @@ fn has(n: Node, name: Text): Bool / {Page} { Option.isSome(Page.attr(n, name)) }
 
 fn attrOr(n: Node, name: Text, other: Text): Text / {Page} { Option.withDefault(Page.attr(n, name), other) }
 
+/// All that a form sends under one name.
+type Sent = { name: Text, values: List<Text> }
+
+fn sent(fields: List<Field>): List<Sent> {
+  let names = List.fold(fields, [], fn(acc: List<Text>, x: Field) => if List.contains(acc, x.name) { acc } else { List.append(acc, x.name) });
+  List.map(names, fn(name: Text) => Sent { name, values: std.List.filterMap(fields, fn(x: Field) => if x.name == name { Some(x.value) } else { None }) })
+}
+
+/// The fields of a form as what reads them in the program takes them: under a name what is sent, or a list if that is several.
+fn formOf(fields: List<Field>): Json {
+  let all = sent(fields);
+  Json.object(List.map(all, fn(x: Sent) => x.name), List.map(all, fn(x: Sent) => if List.length(x.values) > 1 { Json.from(x.values) } else { Json.from(std.List.first(x.values)) }))
+}
+
 /// `t` without `start` at its beginning.
 fn dropStart(t: Text, start: Text): Text { if Text.startsWith(t, start) { Text.substring(t, Text.length(start), Text.length(t)) } else { t } }
 

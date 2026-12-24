@@ -11153,6 +11153,29 @@
    }
   ],
   [
+   "Request.formAll",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
    "Request.file",
    {
     "sig": {
