@@ -2410,7 +2410,7 @@ type Mail = { to: Text, text: Text }
 
 fn onboarding.mail(to: Text, text: Text): Unit / {Net<MailApi>, Secrets} {
   let req = Request.post("/v1/messages") |> Request.withJson(Mail { to, text }) |> Request.withAuth(Auth.bearer(Secrets.get("mailKey")));
-  Http.send(MailApi, req);
+  let _ = Http.send(MailApi, req);   // the rest goes on even if this mail fails
 }
 
 fn onboarding.run(id: Text): Unit / {Net<MailApi>, Secrets, Durable} {
@@ -2684,7 +2684,7 @@ origin Chat = "https://chat.example"
 fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<Chat>} {
   Db.put("note:" ++ id, body);
   Log.info("saved note " ++ id);
-  Http.send(Chat, Request.post("/hooks/notes") |> Request.withBody("New note: " ++ body));
+  let _ = Http.send(Chat, Request.post("/hooks/notes") |> Request.withBody("New note: " ++ body));
   "saved " ++ id
 }
 ```
@@ -3233,7 +3233,8 @@ fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<Resend>, Secrets, 
     send(to, subject, text) => {
       let mail = ResendMail { from: "hello@example.com", to, subject, text };
       let req = Request.post("/emails") |> Request.withJson(mail) |> Request.withAuth(Auth.bearer(Secrets.get("resendKey")));
-      Http.send(Resend, req);
+      // `send` can't say that a mail failed. Give it a `Result` where somebody should know.
+      let _ = Http.send(Resend, req);
       resume(())
     },
   }
