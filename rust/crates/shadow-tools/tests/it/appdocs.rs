@@ -191,6 +191,47 @@ async fn a_typed_route_says_what_it_takes() {
     assert_eq!((form["properties"]["note"]["type"].as_str(), form["required"].to_string()), (Some("string"), r#"["stars"]"#.to_string()));
 }
 
+/// A field of a query, a path or a form can be of a type that JSON has as a text or a number.
+#[tokio::test]
+async fn a_route_says_which_dates_and_choices_it_takes() {
+    const APP: &str = r#"
+        opaque type Day = { n: Int } for Encode.Day, Decode.Day
+        impl Encode<Day> { fn encode(d: Day): Text { "day ${d.n}" } }
+        impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err("expected a day") } } }
+        type Kind = New | Used
+        type Span<a> = { from: a, until: Option<a>, kind: Kind, #[default(Used)] or: Kind, sold: Option<Bool> }
+        type On = { day: Day }
+        fn app.find(q: Query<Span<Day>>): Text { "" }
+        fn app.send(f: FormBody<Span<Day>>): Text { "" }
+        fn app.on(at: Path<On>): Text { "" }
+    "#;
+    let (mut envs, _dir) = promoted(APP, &[("GET /find", "app.find"), ("POST /find", "app.send"), ("GET /days/:day", "app.on")], &[]).await;
+    let map = envs.cb.doc_map("main").await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    let routes: Vec<String> = app
+        .routes
+        .iter()
+        .map(|r| format!("{} {} {}", r.path, r.takes().unwrap_or_default(), r.answers.iter().map(|a| a.status.to_string()).collect::<Vec<_>>().join(" ")))
+        .collect();
+    let fields = "from: Day, kind: Kind, or: Kind = Used, sold: Option<Bool>, until: Option<Day>";
+    assert_eq!(routes, ["/days/:day path day: Day 200 400".to_string(), format!("/find query {fields} 200 400"), format!("/find form {fields} 200 400 415")]);
+    let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Days").await.unwrap();
+    let query = oa["paths"]["/find"]["get"]["parameters"].as_array().unwrap();
+    let query: Vec<String> = query.iter().map(|p| format!("{} {} {}", p["name"].as_str().unwrap(), p["required"], p["schema"])).collect();
+    assert_eq!(
+        query,
+        [
+            r#"from true {"type":"string","title":"Day"}"#,
+            r#"kind true {"enum":["New","Used"],"title":"Kind"}"#,
+            r#"or false {"enum":["New","Used"],"title":"Kind","default":"Used"}"#,
+            r#"sold false {"type":"boolean"}"#,
+            r#"until false {"type":"string","title":"Day"}"#,
+        ]
+    );
+    let form = &oa["paths"]["/find"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
+    assert_eq!(form["required"].to_string(), r#"["from","kind"]"#);
+}
+
 /// A request may leave out what has a default, and an answer never does.
 #[tokio::test]
 async fn a_route_says_what_a_request_may_leave_out() {

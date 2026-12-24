@@ -24,6 +24,41 @@ type One = { n: Int }
 type Names = { constructor: Text, toString: Option<Text>, hasOwnProperty: Bool, valueOf: Option<Int> }
 type By = { #[default(7)] n: Int, #[default("a b")] t: Text, #[default(Some(3))] o: Option<Int>, #[default(Some("z"))] p: Option<Text>, #[default(true)] b: Bool }
 
+type Kind = New | Used
+type Even = { half: Int }
+impl Decode<Even> { fn decode(j: Json): Result<Even, Text> { match Json.int(j) { Some(n) => if n % 2 == 0 { Ok(Even { half: n / 2 }) } else { Err("${n} is odd") }, None => Err("not a number") } } }
+type Word = { said: Text, big: Bool }
+impl Decode<Word> { fn decode(j: Json): Result<Word, Text> { match Json.text(j) { Some(t) => if Text.trim(t) == t && t != "!" { Ok(Word { said: t, big: Text.upper(t) == t }) } else { Err("\"${t}\" is no word") }, None => Err("not a text") } } }
+type Cents = Cents(Int, Text)
+impl Decode<Cents> { fn decode(j: Json): Result<Cents, Text> { match Json.int(j) { Some(n) => Ok(Cents(n, "c")), None => Err("no cents: " ++ Json.encode(j)) } } }
+type Agreed = { yes: Bool }
+impl Decode<Agreed> { fn decode(j: Json): Result<Agreed, Text> { match Json.bool(j) { Some(yes) => if yes { Ok(Agreed { yes }) } else { Err("agree first") }, None => Err("not yes: " ++ Json.encode(j)) } } }
+type Asks = { agreed: Option<Agreed>, kind: Kind, was: Option<Kind>, even: Even, maybe: Option<Even>, word: Word, #[default(Word { said: "w", big: false })] or: Word, sure: Option<Bool>, #[default(Used)] is: Kind, cents: Cents }
+type Span<a> = { from: a, until: Option<a> }
+type Days = { day: std.Date, then: Option<std.Date>, least: std.Dec }
+
+/// A field can be of a type of its own, which is read from a text as it would be read in JSON.
+fn asks(): Text {
+  let asked = fn(kind: Text, was: Text, even: Text, maybe: Text, word: Text, sure: Text) =>
+    Json.object(["kind", "was", "even", "maybe", "word", "or", "sure", "agreed", "is", "cents", "from", "until"], List.map([kind, was, even, maybe, word, word, sure, sure, kind, even, maybe, even], fn(x) => Json.from(x)));
+  let all = [
+    Json.object([], []), Json.object(["kind", "even"], [Json.from(5), Json.from(4)]), asked("New", "", "4", "", "w", ""), asked(" Used ", "Used\n", " 6", "8 ", "", "no"), asked("", " ", " ", "x", " ", " "),
+    asked("new", "0", "5", "7", "!", "maybe"), asked("7", "Old", "04", "-2", " a b ", "YES"), asked("Used", "New", "9223372036854775806", "9223372036854775808", "12", "1"), asked("New", "New", "x", "3 ", " ! ", " TRUE "), asked("New", "New", "1", "0", "0", "0"), asked("New", "New", "2", "2", "2", "2"),
+  ];
+  let days = fn(day: Text, then: Text, least: Text) => {
+    let read: Result<Days, Text> = Form.fromForm(Json.object(["day", "then", "least"], List.map([day, then, least], fn(x) => Json.from(x))));
+    match read { Ok(d) => "${std.Date.iso(d.day)} ${Option.withDefault(Option.map(d.then, std.Date.iso), "-")} ${std.Dec.toText(d.least)}", Err(why) => why }
+  };
+  Text.join(List.concat(
+    [days("2026-12-24", "", "9.90"), days(" 2026-12-24\n", "-000044-03-15", " 12 "), days("2026-13-01", "2026-1-1", "1,5"), days("", " ", ""), days("２０２６-12-24", "é", "1e3"), days("2024-02-29", "2026-02-29", "-0.050")],
+    List.map(all, fn(j: Json) => {
+      let asks: Result<Asks, Text> = Form.fromForm(j);
+      let span: Result<Span<Even>, Text> = Form.fromForm(j);
+      (match asks { Ok(x) => Json.encode(x), Err(why) => why }) ++ " | " ++ (match span { Ok(x) => Json.encode(x), Err(why) => why })
+    })
+  ), "; ")
+}
+
 /// A form's fields come as a record of texts, but any `Json` can be read as one.
 fn forms(): Text {
   let sent = fn(n: Text, t: Text, o: Text, p: Text, b: Text) => Json.object(["n", "t", "o", "p", "b"], List.map([n, t, o, p, b], fn(x) => Json.from(x)));
@@ -45,8 +80,6 @@ type Tree = { name: Text, size: Option<Int>, kids: List<One>, way: Option<Turn>,
 type Turn = Stay | Go2(Int, List<Text>) | Say(Option<Text>)
 type Pair<a> = { left: a, right: Option<Pair2<a>> }
 type Pair2<a> = { only: List<a> }
-type Even = { half: Int }
-impl Decode<Even> { fn decode(j: Json): Result<Even, Text> { match Json.int(j) { Some(n) => if n % 2 == 0 { Ok(Even { half: n / 2 }) } else { Err("${n} is odd") }, None => Err("not a number") } } }
 
 fn read<a: Decode + Encode>(j: Json, _like: Option<a>): Text {
   let r: Result<a, HttpError> = Json.decode(j);
@@ -94,7 +127,7 @@ fn show(r: Row): Text {
 
 fn k.init(rows: List<Row>): Model { Model { rows, there: false } }
 fn k.update(m: Model, msg: Msg): Model { match msg { Go => Model { there: true, ..m } } }
-fn k.view(m: Model): Html<Msg> { <section><button id="go" on:click={Go}>go</button><ul>{List.map(m.rows, fn(r: Row) => <li>{if m.there { show(r) } else { "" }}</li>)}</ul><p>{if m.there { forms() ++ decoded() } else { "" }}</p></section> }
+fn k.view(m: Model): Html<Msg> { <section><button id="go" on:click={Go}>go</button><ul>{List.map(m.rows, fn(r: Row) => <li>{if m.there { show(r) } else { "" }}</li>)}</ul><p>{if m.there { forms() ++ asks() ++ decoded() } else { "" }}</p></section> }
 
-fn t.page(_n: Int): Html { Html.page("k", <main>{Island.of(k.init, k.update, k.view, rows())}<ul>{List.map(rows(), fn(r: Row) => <li>{show(r)}</li>)}</ul><p>{forms() ++ decoded()}</p></main>) }
+fn t.page(_n: Int): Html { Html.page("k", <main>{Island.of(k.init, k.update, k.view, rows())}<ul>{List.map(rows(), fn(r: Row) => <li>{show(r)}</li>)}</ul><p>{forms() ++ asks() ++ decoded()}</p></main>) }
 fn t.whole(n: Int): Text { Html.render(t.page(n)) }

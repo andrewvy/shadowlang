@@ -13,7 +13,7 @@ use crate::core::{
     DerivedDict, FieldTypes, answers_json, answers_own, builtin, builtin_typedef, calls_origin, covers, eff_head, eff_param, eff_param_index, effect_info,
     effect_of_op, effect_params, erase_effect_args, flat_bounds, gives_itself, is_eff_param, is_local_eff, is_pair, later_args, left_out_of, local_eff,
     map_children, map_type, order_before, parse_local_eff, plain_dict, plain_encode, respond_dict, same_type, signal_type, subst_params, table_effects,
-    table_of, tables, walk_type, wrappable_ops, written_name,
+    table_of, tables, walk_type, wrappable_ops, written_name, written_type,
 };
 use crate::cover::{self, Misnamed};
 use crate::defaults;
@@ -4472,8 +4472,13 @@ impl<'e> Checker<'e> {
     /// A builtin trait from the structure of a type that has types inside with impls of their
     /// own: those say what the trait does with their part (see `DerivedDict`).
     fn derive_through(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Expr> {
+        self.through(trait_, trait_, t, w, |c, found| c.look_inside(trait_, t, found, w))
+    }
+
+    /// The dictionary of `trait_` for `t` with the impls of `by` that `look` finds inside.
+    fn through(&mut self, trait_: &str, by: &str, t: &Type, w: &Want, look: impl FnOnce(&mut Self, &mut Inside) -> CR<()>) -> CR<Expr> {
         if self.deriving.iter().any(|(tr, x)| tr == trait_ && x == t) {
-            let around = self.deriving.last().map(|(tr, _)| tr.clone()).unwrap_or_default();
+            let around = self.deriving.last().map_or(by, |(tr, _)| if tr == trait_ { by } else { tr }).to_string();
             let (tn, around, shown) = (self.trait_name(trait_), self.trait_name(&around), self.show(t));
             return Err(self.own_needed(
                 trait_,
@@ -4488,7 +4493,7 @@ impl<'e> Checker<'e> {
         }
         self.deriving.push((trait_.to_string(), t.clone()));
         let mut found = Inside::default();
-        let r = self.look_inside(trait_, t, &mut found, w);
+        let r = look(self, &mut found);
         self.deriving.pop();
         r?;
         let mut params: Vec<u32> = vec![];
@@ -4502,7 +4507,7 @@ impl<'e> Checker<'e> {
                 x => x,
             })
         };
-        let dicts = params.iter().map(|i| self.dict_for(trait_, &Type::Param { i: *i }, w)).collect::<CR<_>>()?;
+        let dicts = params.iter().map(|i| self.dict_for(by, &Type::Param { i: *i }, w)).collect::<CR<_>>()?;
         let others = found.others.into_iter().map(|(trait_, t, e)| Expr::new(ExprKind::Derive { trait_, ty: place(&t), d: vec![e] })).collect();
         Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty: place(t), d: DerivedDict::join(dicts, found.impls, others) }))
     }
@@ -4735,7 +4740,9 @@ impl<'e> Checker<'e> {
         }
     }
 
-    /// Form from a record's structure.
+    /// Form from a record's structure. A field is a Text, an Int or a Bool, or of a type that
+    /// `Decode` reads from one of these: by an impl of its own, or by the names of its constructors
+    /// if none takes an argument. Each may be in an Option.
     fn form_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
         let shown = self.show(t);
         // Request.decodeQuery reads a query string the way on:submit reads a form.
@@ -4748,30 +4755,68 @@ impl<'e> Checker<'e> {
             "`on:submit` and `FormBody<T>` read the form's fields into a record"
         };
         let refuse = |c: &Checker, notes: Vec<String>| {
+            let such = if query {
+                "query parameter, as in `type Search = { q: Text, page: Option<Int> }`"
+            } else {
+                "form field, as in `type NoteForm = { title: Text, priority: Int }`"
+            };
+            let types = "a Text, an Int, a Bool, a type whose constructors take no arguments, one with an `impl Decode` such as `std.Date`, or an Option of one of these";
             c.fail(
                 "S0321",
                 format!("{} has no {}", tick(&shown), tick("Form")),
-                DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("Form<{shown}>")))).notes(notes).help(vec![Help::msg(if query {
-                    "use a record whose fields are Text, Int, Bool, Option<Text> or Option<Int>, one per query parameter, as in `type Search = { q: Text, page: Option<Int> }`"
-                } else {
-                    "use a record whose fields are Text, Int, Bool, Option<Text> or Option<Int>, one per form field, as in `type NoteForm = { title: Text, priority: Int }`"
-                })]),
+                DiagParts::default()
+                    .label(format!("{} needs {}", tick(&w.via), tick(&format!("Form<{shown}>"))))
+                    .notes(notes)
+                    .help(vec![Help::msg(format!("use a record with one field per {such}: each is {types}"))]),
                 &[],
             )
         };
-        let Type::Named { h, .. } = t else { return Err(refuse(self, vec![reads.into()])) };
+        let Type::Named { h, args } = t else { return Err(refuse(self, vec![reads.into()])) };
         let td = self.type_def(h)?;
-        let Some(rec) = td.record.clone().filter(|_| !td.trait_ && !td.effect) else {
+        let Some(rec) = FieldTypes::of(&td, h, args.as_deref().unwrap_or_default()).record.filter(|_| !td.trait_ && !td.effect) else {
             return Err(refuse(self, vec![reads.into()]));
         };
         self.see_inside(h, &td, "build", None)?;
-        let ok = |x: &Type| matches!(x, Type::Text | Type::Int | Type::Bool) || matches!(x, Type::Option { a } if matches!(**a, Type::Text | Type::Int));
-        let bad: Vec<String> = rec.iter().filter(|(_, ft)| !ok(ft)).map(|(n, ft)| format!("{n}: {}", self.show(ft))).collect();
+        let (mut own, mut bad, mut closed) = (vec![], vec![], None);
+        for (n, ft) in &rec {
+            let ft = self.zonk(ft);
+            let one = if let Type::Option { a } = &ft { a } else { &ft };
+            let fits = match one {
+                Type::Text | Type::Int | Type::Bool => true,
+                Type::Named { .. } if self.own_impl("Decode", one, w)?.is_some() => {
+                    own.push(one.clone());
+                    !self.written_as_any(one)
+                }
+                Type::Named { .. } => matches!(self.column_type(one)?, Some(ColumnType::Name(_))),
+                _ => false,
+            };
+            if fits {
+                continue;
+            }
+            bad.push(format!("{n}: {}", self.show(&ft)));
+            if let Type::Named { h, .. } = one
+                && closed.is_none()
+                && self.env.impl_for("Decode", h).is_none()
+                && self.type_def(h)?.opaque.is_some()
+            {
+                closed = Some(self.opaque_note("Decode", h, &self.env.type_name(h)));
+            }
+        }
         if !bad.is_empty() {
             let what = if query { "a query parameter" } else { "a form field" };
-            return Err(refuse(self, vec![format!("{what} is text, so these fields cannot come from one: {}", list(&ticks(&bad)))]));
+            let note = format!("{what} is text, so these fields cannot come from one: {}", list(&ticks(&bad)));
+            return Err(refuse(self, [Some(note), closed].into_iter().flatten().collect()));
         }
-        Ok(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: t.clone(), d: vec![] }))
+        if own.is_empty() {
+            return Ok(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: t.clone(), d: vec![] }));
+        }
+        self.through("Form", "Decode", t, w, |c, found| own.iter().try_for_each(|x| c.look_inside("Decode", x, found, w)))
+    }
+
+    /// Whether a type's own `Encode` writes it as any JSON, as that of a map or a set does, and not
+    /// as a text, a number or a Bool.
+    fn written_as_any(&self, t: &Type) -> bool {
+        head_key(t).and_then(|k| self.env.impl_for("Encode", &k)).is_some_and(|(_, d)| written_type(&d) == Type::Json)
     }
 
     /// Column: the type of a field that a query can compare, because of what a table keeps for it

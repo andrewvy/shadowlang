@@ -788,9 +788,10 @@ impl<'a> S<'a> {
         })
     }
 
-    /// A submitted form (field name to text) read into a record of type t; see typecheck formDict.
-    /// A field that it leaves out is its default. A number that is empty is too, but a text is `""`
-    /// then, and an `Option` is `None`. A text or a number that has no default must be there.
+    /// A submitted form (field name to text) read into a record of type t; see typecheck form_dict.
+    /// A field that it leaves out is its default. One that is empty is too, unless its type has a
+    /// value for that, as a text does, and an `Option` is `None` then. One without a default must
+    /// be there.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
         let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
             return Ok(read(Value::Unit, vec!["the form sent no fields".into()]));
@@ -798,24 +799,19 @@ impl<'a> S<'a> {
         let sh = self.seen.shape(t, h, args)?;
         let (mut f, mut wrong) = (Fields::new(), vec![]);
         for (n, ty) in sh.fields.record.iter().flatten() {
-            let raw = got.get(n).and_then(|x| x.as_str());
-            self.pay(STEP + raw.map_or(0, str::len))?;
-            let given = raw.filter(|r| !js_trim(r).is_empty());
-            let int = |r: &str| parse_int(js_trim(r)).map(Value::Int).ok_or_else(|| format!("{n} must be a whole number"));
-            let left_out = if matches!(ty, Type::Int) { given.is_none() } else { raw.is_none() };
-            let v = match ty {
+            let sent = got.get(n).and_then(|x| x.as_str());
+            self.pay(STEP + sent.map_or(0, str::len))?;
+            let v = match (ty, sent) {
                 // Browsers leave out a box that isn't checked, whatever it was at first.
-                Type::Bool => raw.map_or(Some(false), yes_or_no).map(Value::Bool).ok_or_else(|| format!("{n} must be true or false")),
-                _ if let Some(default) = left_out.then(|| sh.default_of(n)).flatten() => Ok(default),
-                Type::Text | Type::Int if left_out => Err(format!("{n} is required")),
-                Type::Text => Ok(Value::text(raw.unwrap_or_default())),
-                Type::Int => int(raw.unwrap_or_default()),
-                Type::Option { a } => match given {
-                    None => Ok(Value::none()),
-                    Some(r) if matches!(**a, Type::Int) => int(r).map(Value::some),
-                    Some(r) => Ok(Value::some(Value::text(r))),
+                (Type::Bool, None) => Ok(Value::Bool(false)),
+                (Type::Option { a }, Some(sent)) if !js_trim(sent).is_empty() => self.field(n, sent, a)?.map(Value::some),
+                (Type::Option { .. }, Some(_)) => Ok(Value::none()),
+                (_, Some(sent)) if matches!(ty, Type::Text | Type::Bool) || !js_trim(sent).is_empty() => self.field(n, sent, ty)?,
+                _ => match (sent.map(|sent| self.field(n, sent, ty)).transpose()?, sh.default_of(n)) {
+                    (Some(Ok(v)), _) | (_, Some(v)) => Ok(v),
+                    _ if matches!(ty, Type::Option { .. }) => Ok(Value::none()),
+                    _ => Err(format!("{n} is required")),
                 },
-                _ => Err(format!("{n} cannot come from a form")),
             };
             match v {
                 Ok(v) => drop(f.insert(n.as_str().into(), v)),
@@ -823,6 +819,43 @@ impl<'a> S<'a> {
             }
         }
         Ok(read(Value::rec(f), wrong))
+    }
+
+    /// What was sent for the field `n` of a form, as a value of type `t`.
+    fn field(&self, n: &str, sent: &str, t: &Type) -> R<Result<Value, String>> {
+        Ok(match t {
+            Type::Text => Ok(Value::text(sent)),
+            Type::Int => parse_int(js_trim(sent)).map(Value::Int).ok_or_else(|| format!("{n} must be a whole number")),
+            Type::Bool => yes_or_no(sent).map(Value::Bool).ok_or_else(|| format!("{n} must be true or false")),
+            Type::Named { h, args } => {
+                // As JSON would have it: as this text, without spaces that were typed around it, as
+                // the number that it is, or as yes or no. The first that the type takes is meant.
+                let trimmed = js_trim(sent);
+                let mut ways = vec![serde_json::Value::from(sent)];
+                ways.extend((trimmed != sent).then(|| trimmed.into()));
+                ways.extend(parse_int(trimmed).map(serde_json::Value::from));
+                ways.extend(yes_or_no(sent).map(serde_json::Value::from));
+                // If it takes none, the error is what it says of the first, so that comes first
+                // which a type around a number or a `Bool` is about.
+                let shape = self.seen.shape(t, h, args)?;
+                let held: Vec<&Type> = shape.fields.all().collect();
+                ways.sort_by_key(|j| match held[..] {
+                    [Type::Int] => !j.is_number(),
+                    [Type::Bool] => !j.is_boolean(),
+                    _ => false,
+                });
+                let decode = S { trait_: "Decode", ..*self };
+                let mut said = None;
+                for j in &ways {
+                    match decode.fits(j, t, At::Top, &mut vec![])? {
+                        Ok(v) => return Ok(Ok(v)),
+                        Err(m) => said = said.or(Some(format!("{n}: {m}"))),
+                    }
+                }
+                Err(said.unwrap_or_default())
+            }
+            _ => Err(format!("{n} cannot come from a form")),
+        })
     }
 }
 

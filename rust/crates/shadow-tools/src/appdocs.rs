@@ -13,7 +13,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, Label, Type, TypeDef, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{has_hash_prefix, short_hash};
 use shadow_deploy::env::{Environments, behind};
-use shadow_lang::core::{subst_params, walk_type};
+use shadow_lang::core::{FieldTypes, subst_params, walk_type};
 use shadow_lang::defaults;
 use shadow_lang::print::{Names, print_part, print_type};
 use shadow_runtime::{router, schedule};
@@ -43,20 +43,20 @@ pub struct Param {
 }
 
 impl Param {
-    /// Whether a request has to have it. Of a query's and a form's fields that is a text and a number
-    /// without a default: a `Bool` that is left out is `false`, and an `Option` is `None`.
+    /// Whether a request has to have it. Of a query's and a form's fields those without a default,
+    /// but a `Bool` that is left out is `false`, and an `Option` is `None`.
     fn required(&self) -> bool {
-        self.place == "path" || matches!(self.t, Type::Text | Type::Int) && self.default.is_none()
+        self.place == "path" || !matches!(self.t, Type::Bool | Type::Option { .. }) && self.default.is_none()
     }
 
     /// Whether what a request has there can be wrong for a typed handler, which is a 400: a body can
-    /// be any JSON, a number not a number, and a text missing.
+    /// be any JSON, a number or a date can be neither, and a text missing.
     fn may_be_refused(&self) -> bool {
         let t = if let Type::Option { a } = &self.t { a } else { &self.t };
         match self.place.as_str() {
             "body" => true,
             "request" => false,
-            place => matches!(t, Type::Int | Type::Bool) || place != "path" && self.required(),
+            place => *t != Type::Text || place != "path" && self.required(),
         }
     }
 }
@@ -243,7 +243,10 @@ fn params_of(wire: Wire, path: &str, params: &[Type], typed: bool, names: &dyn N
         return params.iter().enumerate().map(at).collect();
     }
     let of = |t: &Type| if let Type::Named { h, .. } = t { wire.type_def(h) } else { None };
-    let fields = |t: &Type| of(t).and_then(|td| td.record.clone()).unwrap_or_default();
+    let fields = |t: &Type| match t {
+        Type::Named { h, args } => of(t).and_then(|td| FieldTypes::of(&td, h, args.as_deref().unwrap_or_default()).record).unwrap_or_default(),
+        _ => vec![],
+    };
     // Browsers leave out a box that isn't checked, so a Bool that is left out is `false`.
     let given = |t: &Type, f: &str, ft: &Type| {
         let default = wire.default_of(&*of(t)?, f, ft).filter(|_| *ft != Type::Bool)?;

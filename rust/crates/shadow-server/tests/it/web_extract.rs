@@ -299,6 +299,125 @@ async fn a_query_and_a_form_are_read_as_they_are_meant_or_refused() {
     srv.stop().await;
 }
 
+/// A motto may be empty, and keeps its spaces.
+const KINDS: &str = r#"
+opaque type Email = { raw: Text } for app.email, Encode.Email
+fn app.email(t: Text): Result<Email, Text> { if Text.contains(t, "@") { Ok(Email { raw: t }) } else { Err("expected an email address") } }
+impl Encode<Email> { fn encode(e: Email): Text { e.raw } }
+impl Decode<Email> { fn decode(j: Json): Result<Email, Text> { match Json.text(j) { Some(t) => app.email(t), None => Err("expected a text") } } }
+
+opaque type UserId = { n: Int } for app.userId, Encode.UserId
+fn app.userId(n: Int): Result<UserId, Text> { if n > 0 { Ok(UserId { n: n }) } else { Err("the first user is 1") } }
+impl Encode<UserId> { fn encode(id: UserId): Int { id.n } }
+impl Decode<UserId> { fn decode(j: Json): Result<UserId, Text> { match Json.int(j) { Some(n) => app.userId(n), None => Err("expected the number of a user") } } }
+
+opaque type Motto = { raw: Text } for Encode.Motto, Decode.Motto
+impl Encode<Motto> { fn encode(m: Motto): Text { m.raw } }
+impl Decode<Motto> { fn decode(j: Json): Result<Motto, Text> { match Json.text(j) { Some(t) => Ok(Motto { raw: t }), None => Err("expected a text") } } }
+
+opaque type Agreed = { yes: Bool } for Encode.Agreed, Decode.Agreed
+impl Encode<Agreed> { fn encode(a: Agreed): Bool { a.yes } }
+impl Decode<Agreed> {
+  fn decode(j: Json): Result<Agreed, Text> { match Json.bool(j) { Some(yes) => if yes { Ok(Agreed { yes: yes }) } else { Err("agree first") }, None => Err("expected yes") } }
+}
+
+type Most<a> = { of: a }
+impl<a: Decode + Order> Decode<Most<a>> {
+  fn decode(j: Json): Result<Most<a>, Text> { let of: a = Decode.decode(j)?; match List.max([of]) { Some(of) => Ok(Most { of: of }), None => Err("none") } }
+}
+
+type Sort = Newest | Oldest
+type Who = { email: Email, motto: Motto, sort: Sort, user: UserId }
+type Find = {
+  sort: Option<Sort>,
+  #[default(Oldest)] then: Sort,
+  email: Option<Email>,
+  motto: Option<Motto>,
+  done: Option<Bool>,
+  #[default(Some(true))] open: Option<Bool>,
+  agreed: Option<Agreed>,
+}
+type At<a> = { sort: Sort, user: a }
+
+fn app.join(f: FormBody<Who>): Who { f.value }
+fn app.joins(q: Query<Who>): Who { q.value }
+fn app.hand(req: Request): Result<Who, HttpError> { Request.decodeQuery(req) }
+fn app.find(q: Query<Find>): Find { q.value }
+fn app.at(at: Path<At<UserId>>): At<UserId> { at.value }
+fn app.most(at: Path<At<Most<Int>>>): Int { at.value.user.of }
+fn app.router(): Router {
+  Router.routes([
+    Route.post("/who", app.join), Route.get("/who", app.joins), Route.get("/hand", app.hand), Route.get("/find", app.find),
+    Route.get("/at/:sort/:user", app.at), Route.get("/most/:sort/:user", app.most),
+  ])
+}
+"#;
+
+/// Whatever JSON reads from a text or a number, a query, a path and a form read too: a type goes by
+/// its own `Decode`, and one whose constructors take no arguments by their names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_and_a_form_read_types_of_the_app_as_json_does() {
+    let (srv, _dir) = web::serve_app_granting(KINDS, &[("ROUTER", "app.router"), ("GET /by-itself/:sort/:user", "app.at")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let who = |email: &str, motto: &str, sort: &str, user: i64| Ok(json!({ "email": email, "motto": motto, "sort": sort, "user": user }));
+    for (sent, want) in [
+        ("email=a%40b&motto=x&sort=Newest&user=7", who("a@b", "x", "Newest", 7)),
+        // As it was sent if the type takes that, and else without the spaces around it.
+        ("email=+a%40b&motto=+x+&sort=+Newest&user=+7+", who(" a@b", " x ", "Newest", 7)),
+        // A text that looks like a number is a text for a type that takes one.
+        ("email=a%40b&motto=007&sort=Oldest&user=007", who("a@b", "007", "Oldest", 7)),
+        ("email=a%40b&motto=&sort=Newest&user=1", who("a@b", "", "Newest", 1)),
+        ("email=a%40b&motto=++&sort=Newest&user=1", who("a@b", "  ", "Newest", 1)),
+        ("", Err("email is required; motto is required; sort is required; user is required")),
+        ("email=&motto=&sort=+&user=", Err("email is required; sort is required; user is required")),
+        (
+            "email=a&motto=x&sort=newest&user=ann",
+            Err(r#"email: expected an email address; sort: expected one of "Newest", "Oldest", found "newest"; user: expected the number of a user"#),
+        ),
+        // What is wrong with a number is said of the number, and of a text for a type around a text.
+        (
+            "email=12&motto=x&sort=0&user=0",
+            Err(r#"email: expected an email address; sort: expected one of "Newest", "Oldest", found "0"; user: the first user is 1"#),
+        ),
+    ] {
+        let form = c.post(format!("{base}/who")).header("content-type", "application/x-www-form-urlencoded").body(sent).send();
+        let (asked, hand) = (c.get(format!("{base}/who?{sent}")).send(), c.get(format!("{base}/hand?{sent}")).send());
+        for (what, r) in [("form", form.await), ("query", asked.await), ("query", hand.await)] {
+            let want = want.clone().map_or_else(|message| (400, err("bad_request", &format!("{what}: {message}"))), |v| (200, v));
+            assert_eq!(parts(r.unwrap()).await, want, "{what} {sent}");
+        }
+    }
+    let nothing = json!({ "sort": null, "then": "Oldest", "email": null, "motto": null, "done": null, "open": true, "agreed": null });
+    let with = |more: Value| {
+        let mut found = nothing.clone();
+        more.as_object().unwrap().iter().for_each(|(k, v)| found[k] = v.clone());
+        (200, found)
+    };
+    for (path, want) in [
+        ("find", with(json!({}))),
+        // Empty is None for an Option, and the default for a type that has no value for an empty text.
+        ("find?sort=&then=&email=&motto=&done=&open=&agreed=", with(json!({ "open": null }))),
+        (
+            "find?sort=Newest&then=Newest&email=a@b&motto=m&done=no&open=0",
+            with(json!({ "sort": "Newest", "then": "Newest", "email": "a@b", "motto": "m", "done": false, "open": false })),
+        ),
+        ("find?done=yes&open=ON&agreed=on", with(json!({ "done": true, "agreed": true }))),
+        ("find?agreed=1", with(json!({ "agreed": true }))),
+        ("find?agreed=no", (400, err("bad_request", "query: agreed: agree first"))),
+        ("find?agreed=5", (400, err("bad_request", "query: agreed: expected yes"))),
+        ("find?done=maybe&email=a", (400, err("bad_request", "query: done must be true or false; email: expected an email address"))),
+        ("at/Newest/7", (200, json!({ "sort": "Newest", "user": 7 }))),
+        ("by-itself/Newest/7", (200, json!({ "sort": "Newest", "user": 7 }))),
+        ("at/New/x", (400, err("bad_request", r#"path: sort: expected one of "Newest", "Oldest", found "New"; user: expected the number of a user"#))),
+        ("most/Oldest/7", (200, json!(7))),
+        ("most/Oldest/x", (400, err("bad_request", r#"path: user: expected Int, found "x""#))),
+    ] {
+        assert_eq!(parts(c.get(format!("{base}/{path}")).send().await.unwrap()).await, want, "{path}");
+    }
+    srv.stop().await;
+}
+
 /// Only `at.email` and `at.page` make an Email and a Page.
 const TYPES_INSIDE: &str = r#"
 opaque type Email = { raw: Text } for at.email, at.raw
