@@ -9,7 +9,8 @@
 //! where it only shows a value. So once a type gets an impl of its own of any trait (or loses it),
 //! the code that used the other one is checked again and follows, as the callers of anything that
 //! moves do. It makes no difference whether an edit, another branch or a library brings the impl, or
-//! the code.
+//! the code. An impl can be for one use of a generic type alone, such as `Box<Int>`. One that comes
+//! to be for more of them, or for others, moves the code about those.
 //!
 //! An impl that can't follow its type to a new version is left behind. Until it is changed or
 //! deleted, nothing goes by the type's structure in its place ([`LeftBehind`]).
@@ -35,13 +36,31 @@ use shadow_core::error::{DiagParts, Help, Span};
 use shadow_lang::core::{DerivedDict, by_hash, is_builtin_typedef, left_out_of, walk_derived, walk_expr, walk_type, written_type};
 use shadow_lang::lint::Finding;
 use shadow_lang::print::Names;
-use shadow_lang::typecheck::{check_term, only_from_its_library, values_depend_on};
+use shadow_lang::typecheck::{check_term, impl_head, only_from_its_library, values_depend_on};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The impls of types that code goes by, by what each is for (`trait|head`).
-pub(crate) type OwnImpls = HashMap<String, String>;
+pub(crate) type OwnImpls = HashMap<String, OwnImpl>;
+
+/// An impl that code goes by.
+pub(crate) struct OwnImpl {
+    /// Its hash. None if an edit is about to write it.
+    pub hash: Option<String>,
+    /// The type that it is for: every `Box<a>`, or `Box<Int>` alone.
+    pub of: Type,
+}
+
+impl OwnImpl {
+    /// Is this for all that an impl for `of` is for, which is one for the same type?
+    fn covers(&self, of: &Type) -> bool {
+        for_every_use(&self.of).is_some() || self.of == *of
+    }
+}
+
+/// What an impl is for (`trait|head`), and the type as it names it.
+pub(crate) type ImplFor = (String, Type);
 
 /// The impls of a codebase's own that are still for an earlier version of their type or their trait:
 /// what each would be for by now (`trait|head`), and its name.
@@ -218,14 +237,15 @@ impl Codebase {
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         let impls = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(Kind::Impl));
         let chosen = self.choose(ns, impls.filter_map(|(n, h)| Some((n.as_str(), self.impl_for(h)?, h))));
-        chosen.into_iter().map(|(k, c)| (k, c.what.clone())).collect()
+        let own = |h: &String| Some(OwnImpl { hash: Some(h.clone()), of: impl_head(&*self.term(h)?)?.clone() });
+        chosen.into_iter().filter_map(|(k, c)| Some((k, own(c.what)?))).collect()
     }
 
     /// The types with an `Encode` of their own in `ns`, which is loaded, and what each is written as:
     /// `Text`, `Int`, `Bool` or some `Json`.
     pub fn written_types(&self, ns: &NsMap) -> HashMap<String, Type> {
         let own = self.own_impls(ns).into_iter();
-        own.filter_map(|(k, h)| Some((k.strip_prefix("Encode|")?.to_string(), written_type(&*self.term(&h)?)))).collect()
+        own.filter_map(|(k, i)| Some((k.strip_prefix("Encode|")?.to_string(), written_type(&*self.term(&i.hash?)?)))).collect()
     }
 
     fn holders<'a>(&'a self, keys: impl Iterator<Item = &'a String>) -> Holders<'a> {
@@ -244,7 +264,7 @@ impl Codebase {
             // How a value is answered or taken from a request says nothing of one that holds it.
             return matches!(ty, Type::Named { h, .. } if holders.heads.contains(h.as_str()));
         }
-        holders.closed = inside.iter().filter_map(|d| for_every_use(d)).collect();
+        holders.closed = inside.iter().filter_map(|d| for_every_use(impl_head(d)?)).collect();
         let mut hit = false;
         walk_type(ty, &mut |t| hit = hit || matches!(t, Type::Named { h, .. } if holders.has(h)));
         hit
@@ -286,7 +306,7 @@ impl Codebase {
         let exports: HashSet<&String> = exports.collect();
         let of_types = |k: &str| k.split_once('|').is_some_and(|(t, h)| values_depend_on(t) && types.contains(h));
         let known = |k: &str| k.split_once('|').is_some_and(|(t, _)| !self.is_type_hash(t) || exports.iter().any(|h| *h == t));
-        let theirs: OwnImpls = exports.iter().filter_map(|h| Some((self.impl_for(h)?, (*h).clone()))).filter(|(k, _)| of_types(k)).collect();
+        let theirs: HashMap<String, String> = exports.iter().filter_map(|h| Some((self.impl_for(h)?, (*h).clone()))).filter(|(k, _)| of_types(k)).collect();
         let find = |of: &dyn Fn(&HashSet<&String>) -> bool| theirs.keys().find(|k| of(&HashSet::from([*k]))).cloned();
         let own: HashSet<&String> = ns.iter().filter(|(n, h)| self.kind_of(h) == Some(Kind::Impl) && !self.is_pinned(ns, n)).map(|(_, h)| h).collect();
         let free = |k: &str, x: &String| own.contains(x) && k.split_once('|').is_some_and(|(t, _)| !only_from_its_library(t));
@@ -313,8 +333,8 @@ impl Codebase {
     }
 
     /// The terms of `terms` (name, hash) that have to be checked again now that a type has another
-    /// impl than before, or has one, or has none any more. `came` says which of them were
-    /// written elsewhere, so may use an impl that `ns` never had.
+    /// impl than before, or has one, also for more uses of it than before, or has none any more.
+    /// `came` says which of them were written elsewhere, so may use an impl that `ns` never had.
     pub(crate) async fn on_other_impls<'a>(
         &mut self,
         terms: &[(&'a String, &'a String)],
@@ -322,9 +342,10 @@ impl Codebase {
         now: &OwnImpls,
         came: &(dyn Fn(&str) -> bool + Send + Sync),
     ) -> CbResult<IndexSet<String>> {
-        let new: HashSet<&String> = now.keys().filter(|k| !before.contains_key(*k)).collect();
+        let new: HashSet<&String> = now.iter().filter(|(k, i)| before.get(*k).is_none_or(|was| !was.covers(&i.of))).map(|(k, _)| k).collect();
         let all: HashSet<&String> = now.keys().collect();
-        let old: HashSet<&String> = before.iter().filter(|(k, h)| now.get(*k) != Some(h)).map(|(_, h)| h).collect();
+        let hash_now = |k: &String| now.get(k).and_then(|i| i.hash.as_ref());
+        let old: HashSet<&String> = before.iter().filter(|(k, i)| hash_now(k) != i.hash.as_ref()).filter_map(|(_, i)| i.hash.as_ref()).collect();
         let terms: Vec<(&String, &String)> = terms.iter().copied().filter(|(n, _)| !new.is_empty() || !old.is_empty() || came(n)).collect();
         // Which of the definitions that code from elsewhere uses are impls: some may have no name here.
         let used = terms.iter().filter(|(n, _)| came(n)).filter_map(|(_, h)| self.info(h)).flat_map(|i| i.deps.clone());
@@ -345,7 +366,7 @@ impl Codebase {
         };
         self.load_shallow(near.iter().map(|(_, h)| h)).await?;
         let apart = |n: &str, h: &str| {
-            let stray = |x: &String| old.contains(x) || came(n) && self.impl_for(x).is_some_and(|k| now.get(&k) != Some(x));
+            let stray = |x: &String| old.contains(x) || came(n) && self.impl_for(x).is_some_and(|k| hash_now(&k) != Some(x));
             self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.code(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
         };
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
@@ -472,11 +493,9 @@ fn alias_of(name: &str) -> &str {
     name.split_once('.').map_or(name, |(alias, _)| alias)
 }
 
-/// The type an impl is for, if it is for every use of that type.
-fn for_every_use(d: &TermDef) -> Option<String> {
-    let Type::Fn { ret, .. } = &d.sig else { return None };
-    let Type::Named { args: Some(of), .. } = &**ret else { return None };
-    let Some(Type::Named { h, args }) = of.first() else { return None };
+/// The type that an impl for `of` is for, if it is for every use of that type.
+fn for_every_use(of: &Type) -> Option<String> {
+    let Type::Named { h, args } = of else { return None };
     let mut seen = HashSet::new();
     args.iter().flatten().all(|a| matches!(a, Type::Param { i } if seen.insert(*i))).then(|| h.clone())
 }

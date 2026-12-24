@@ -312,6 +312,57 @@ fn page(req: Request): Result<Page, HttpError> { Request.decodeQuery(req) }";
     assert!(e.contains("`Decode.Day` is still used, so nothing was deleted") && e.contains("on uses `Decode.Day`"), "{e}");
 }
 
+/// An impl can be for one use of a generic type alone. Code about another use goes by its structure
+/// until an impl is for that one too.
+#[tokio::test]
+async fn code_follows_an_impl_that_comes_to_be_for_other_uses_of_its_type() {
+    let types = "type Kind<a> = New | Used\ntype Held = { kind: Kind<Text>, n: Int }";
+    let impls = |params: &str, of: &str| {
+        format!(
+            "impl{params} Order<Kind<{of}>> {{ fn compare(_a: Kind<{of}>, _b: Kind<{of}>): Ordering {{ Less }} }}
+impl{params} Eq<Kind<{of}>> {{ fn eq(_a: Kind<{of}>, _b: Kind<{of}>): Bool {{ true }} }}
+impl{params} Encode<Kind<{of}>> {{ fn encode(_k: Kind<{of}>): Text {{ \"a kind\" }} }}"
+        )
+    };
+    let code = "fn first(a: Kind<Text>): Ordering { Order.compare(a, Used) }
+fn number(a: Kind<Int>): Ordering { Order.compare(a, Used) }
+fn held(a: Held): Ordering { Order.compare([a], []) }
+fn same(a: Kind<Text>, b: Kind<Text>): Bool { a == b }
+fn written(a: Held): Text { Json.encode(a) }
+fn caller(a: Kind<Text>): Ordering { first(a) }
+fn shown(a: Kind<Text>): Text { Show.show(a) }";
+    let all = [impls("", "Int"), impls("", "Text"), impls("<a>", "a")];
+    for (i, now) in all.iter().enumerate() {
+        let mut want = codebase(&[types, now, code]).await;
+        let want = ns(&mut want, "main").await;
+        for before in all.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, b)| b) {
+            let mut cb = codebase(&[types, before, code]).await;
+            assert!(saved(&mut cb, "main", now).await.todos.is_empty());
+            assert_eq!(ns(&mut cb, "main").await, want, "{before}\n{now}");
+            replays(&mut cb, "main").await;
+            // By a merge, too.
+            for (here, there) in [(code, &now[..]), (now, code)] {
+                let mut cb = codebase(&[types, before]).await;
+                cb.fork("main", "x").await.unwrap();
+                saved(&mut cb, "main", here).await;
+                saved(&mut cb, "x", there).await;
+                assert!(cb.merge("x", "main", "agent:a").await.unwrap().todos.is_empty());
+                assert_eq!(ns(&mut cb, "main").await, want, "{before}\n{now}");
+                replays(&mut cb, "main").await;
+            }
+        }
+    }
+
+    // Code about every use can't tell whether an impl for one is meant. It goes on once that is for all.
+    let wide = "fn wide<a: Order>(x: Kind<a>): Ordering { Order.compare(x, Used) }";
+    let mut want = codebase(&[types, &all[2], wide]).await;
+    let mut cb = codebase(&[types, wide]).await;
+    let todos = saved(&mut cb, "main", &all[0]).await.todos;
+    assert!(todos.len() == 1 && todos[0].name == "wide", "{todos:?}");
+    assert!(saved(&mut cb, "main", &all[2]).await.todos.is_empty());
+    assert_eq!(ns(&mut cb, "main").await["wide"], ns(&mut want, "main").await["wide"]);
+}
+
 #[tokio::test]
 async fn what_can_no_longer_be_compared_leaves_its_code_as_a_todo() {
     let types = "type Key = { of: Int }
