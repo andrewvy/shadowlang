@@ -20,7 +20,7 @@
 //!   the one that it got first. If the definition is gone, the code stays on it, also where the name
 //!   is something else's by now.
 
-use super::undo::{self, Left};
+use super::undo::{self, Left, Thing};
 use super::{Candidate, Change, Graph, Held, Marks, Move, Moved, Wrote};
 use crate::names::{Renamed, gone_name, is_gone_name};
 use crate::{Called, NsMap};
@@ -713,6 +713,15 @@ impl Defs {
         };
         let of = all(one);
         all(other).iter().any(|n| of.contains(n))
+    }
+
+    /// Does this name hold the definition that a change added, and as what? None if the name comes up once.
+    pub(super) fn is_now(&self, name: &str, (added, as_what): Thing) -> Option<bool> {
+        let (_, group) = self.names.get(name)?;
+        let is = |n: &usize| self.changes[self.nodes[*n].by] == added && self.nodes[*n].name == as_what;
+        let first = self.names.get(as_what).filter(|(_, of)| of == group).and_then(|(nodes, _)| nodes.iter().copied().find(is));
+        let has = self.now.has.get(name).map(|h| h.node);
+        Some(first.is_some_and(|first| has.is_some_and(|has| self.is_kin(first, has))))
     }
 
     /// The definition that a name is for whoever knows only of the changes `known`, or was.

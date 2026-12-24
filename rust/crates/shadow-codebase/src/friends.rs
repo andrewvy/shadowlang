@@ -206,13 +206,13 @@ impl Codebase {
         Ok(self.opaque_types(ns))
     }
 
-    /// [`Codebase::friend_ops`] between any two versions, for a merge or a back-out.
-    pub async fn list_ops(&mut self, before: &NsMap, after: &NsMap) -> CbResult<Vec<PatchOp>> {
+    /// [`Codebase::friend_ops`] between any two versions, the later of which `renamed` some definitions.
+    pub async fn list_ops(&mut self, before: &NsMap, after: &NsMap, renamed: &[(String, String)]) -> CbResult<Vec<PatchOp>> {
         if before.friends == after.friends {
             return Ok(vec![]);
         }
         let (before, after) = (self.load_opaque_types(before).await?, self.load_opaque_types(after).await?);
-        Ok(self.friend_ops(&before, &after, &[]))
+        Ok(self.friend_ops(&before, &after, renamed))
     }
 
     /// Once a change's moves (`applied`) took `before` to `ns`: let look inside its types whoever

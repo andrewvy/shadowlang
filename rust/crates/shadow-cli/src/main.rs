@@ -1402,7 +1402,7 @@ async fn diff_command(ws: &mut Workspace, look: &Look, from: &str, to: &str, jso
         rows.push(format!("{sign} {n}{hashes}"));
         lines.push(look.signed(sign, n));
     }
-    for op in ws.envs.cb.list_ops(&x, &y).await? {
+    for op in ws.envs.cb.list_ops(&x, &y, &[]).await? {
         rows.push(op.line());
         lines.push(op.line());
     }

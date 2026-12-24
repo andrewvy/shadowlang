@@ -71,6 +71,7 @@
 
 mod both;
 mod defs;
+mod listed;
 mod parts;
 pub(crate) mod settle;
 mod undo;
@@ -1488,13 +1489,19 @@ impl Codebase {
         for n in touched.iter().filter(|n| !is_pair(n)).chain(&used).chain(named) {
             deps.extend(set.last_moved(n));
         }
-        // Who may look inside a type: whoever said so before of the same definition, and the
-        // type. What a definition written here may look inside, it may because someone said so.
+        // Who may look inside a type: whoever said so before of the same definition, also by a name
+        // that it had then, and the type. What a definition written here may look inside, it may
+        // because someone said so.
         for (made, t) in self.opaque_types(&r.ns) {
-            let moved: Vec<String> = rec.moves.iter().filter_map(|m| m.lists(&made)).map(|by| pair(&made, by)).collect();
-            if !moved.is_empty() {
+            let listed: Vec<&str> = rec.moves.iter().filter_map(|m| m.lists(&made)).collect();
+            if !listed.is_empty() {
                 deps.extend(set.last_moved(&t.name));
             }
+            // What a merge writes says itself what it builds on.
+            for by in listed.iter().filter(|_| r.on.is_empty()) {
+                deps.extend(self.renamers(set, by).await?);
+            }
+            let moved: Vec<String> = listed.into_iter().map(|by| pair(&made, by)).collect();
             let used = t.friends.iter().filter(|f| written.contains(f.as_str())).map(|f| pair(&made, f));
             deps.extend(moved.into_iter().chain(used).filter_map(|p| set.movers(&p)).flatten());
         }
@@ -1883,18 +1890,21 @@ impl Codebase {
         if all.len() == g.closure(heads).len() {
             return Ok(None);
         }
-        let joined = self.with_all(on, g, all, vec![]).await?;
+        let mut joined = self.with_all(on, g, all.clone(), vec![]).await?;
         let (made, both) = self.put_together(on, &joined, author).await?;
-        if made.is_empty() {
-            return Ok(Some(joined));
+        if !made.is_empty() {
+            // What follows those names follows what they are now.
+            match self.with_all(on, joined.g.clone(), all.clone(), made).await {
+                Ok(j) => joined = Joined { both, ..j },
+                Err(e) if is_store_err(&e) => return Err(e),
+                // All that was in the way is a conflict, and stays one.
+                Err(_) => {}
+            }
         }
-        // What follows those names follows what they are now.
-        match self.with_all(on, joined.g.clone(), joined.all.clone(), made).await {
-            Ok(joined) => Ok(Some(Joined { both, ..joined })),
-            Err(e) if is_store_err(&e) => Err(e),
-            // All that was in the way is a conflict, and stays one.
-            Err(_) => Ok(Some(joined)),
-        }
+        let Some(lists) = self.write_lists(&joined, author).await? else { return Ok(Some(joined)) };
+        let Joined { g, made, both, .. } = joined;
+        let made = made.iter().map(|id| g.nodes[id].clone()).chain([lists]).collect();
+        Ok(Some(Joined { both, ..self.with_all(on, g, all, made).await? }))
     }
 
     /// A branch with all of these changes, some of which it has, and then the ones just `made`.
@@ -1981,7 +1991,7 @@ impl Codebase {
         let renamed = g.new_names((&all, &moved, &ns), &set.heads, incoming);
         let written: HashSet<String> = new.iter().chain(&made).flat_map(|id| g.nodes[id].names()).chain(renamed.wrote().cloned()).collect();
         let mut ops = ns_ops(before, &ns, &written, |n| before.written().get(n) != ns.written().get(n));
-        ops.extend(self.list_ops(before, &ns).await?);
+        ops.extend(self.list_ops(before, &ns, &renamed.mine).await?);
         let cs: Vec<&Change> = new.iter().map(|id| &g.nodes[id]).collect();
         let info = SetInfo { added: new.iter().chain(&made).cloned().collect(), ..self.info_of(&g, &all, moved) };
         let r = self.move_branch(into, dst, etag, ns, ops, todos, author, intent_of(&cs), info).await?;
