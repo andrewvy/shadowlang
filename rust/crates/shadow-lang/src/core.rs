@@ -557,16 +557,26 @@ fn map_eff_atom(e: &str, f: &mut dyn FnMut(Type) -> Type) -> String {
     }
 }
 
+/// Apply a type map to a set of effects. Hashes are what puts them in order, so one that moves
+/// may have another place, and two may be one now.
+fn map_effects(eff: Vec<String>, f: &mut dyn FnMut(Type) -> Type) -> Vec<String> {
+    let mapped: Vec<String> = eff.iter().map(|e| map_eff_atom(e, f)).collect();
+    if mapped == eff {
+        return eff;
+    }
+    let mut out: Vec<String> = mapped.into_iter().collect::<IndexSet<_>>().into_iter().collect();
+    sort_effects(&mut out);
+    out
+}
+
 /// Rebuild a type bottom-up, applying `f` to every node (post-order).
 pub fn map_type(t: Type, f: &mut dyn FnMut(Type) -> Type) -> Type {
     let r = match t {
         Type::List { a } => Type::List { a: Box::new(map_type(*a, f)) },
         Type::Option { a } => Type::Option { a: Box::new(map_type(*a, f)) },
-        Type::Fn { params, ret, eff } => Type::Fn {
-            params: params.into_iter().map(|p| map_type(p, f)).collect(),
-            ret: Box::new(map_type(*ret, f)),
-            eff: eff.iter().map(|e| map_eff_atom(e, f)).collect(),
-        },
+        Type::Fn { params, ret, eff } => {
+            Type::Fn { params: params.into_iter().map(|p| map_type(p, f)).collect(), ret: Box::new(map_type(*ret, f)), eff: map_effects(eff, f) }
+        }
         Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.into_iter().map(|a| map_type(a, f)).collect()) },
         Type::SelfRef { args: Some(args) } if !args.is_empty() => Type::SelfRef { args: Some(args.into_iter().map(|a| map_type(a, f)).collect()) },
         other => other,
