@@ -276,7 +276,7 @@ impl Defs {
             match m {
                 m if !self.moves(m) => {}
                 Move::Add { name, hash } | Move::Move { name, to: hash, .. } => {
-                    let mut is = self.take(name, i);
+                    let mut is = if matches!(m, Move::Add { .. }) { self.is_to_get(name, i) } else { self.take(name, i) };
                     if is.is_empty() {
                         // What was deleted is there again.
                         had.extend(if c.undo.is_some() { self.last_gone(name, i) } else { None });
@@ -286,8 +286,7 @@ impl Defs {
                 }
                 Move::Rename { from, to, hash } => {
                     let is = self.take(from, i);
-                    // Nothing had the name for them, so what is there is in conflict.
-                    let there = self.take(to, i);
+                    let there = self.is_to_get(to, i);
                     if !there.is_empty() {
                         self.done(i, there, None);
                     }
@@ -373,6 +372,12 @@ impl Defs {
             is.extend(first);
         }
         is
+    }
+
+    /// What was to get a name that change `i` gives to something else. Nothing had it for whoever made that,
+    /// so this was a conflict, and they may not know why something else goes by another name.
+    fn is_to_get(&mut self, name: &str, i: usize) -> Vec<usize> {
+        if self.alive(name, &self.knows[i]).is_empty() { vec![] } else { self.take(name, i) }
     }
 
     /// Whoever saw no name come up twice went by the names alone: if somebody changed a definition that

@@ -504,6 +504,25 @@ async fn the_one_that_went_without_its_name_is_the_same_everywhere() {
     }
 }
 
+/// Whoever gives a name that is free to a function says nothing of the one that had it before, also if
+/// they can't know why the new name of that one is free as well.
+#[tokio::test]
+async fn a_name_that_is_free_again_is_nobody_elses() {
+    let one = ["x: b is e", "x: e is d", "x: a is b", "y: c is e", "x + y", "x: b is c"];
+    let other = ["x: c is d", "x: fn b(): Int { 20 }", "y: b is d", "x: d is n", "x + y", "x: a is b"];
+    for (lines, is) in [(one, [("c", 1), ("d", 2), ("e", 3)]), (other, [("b", 1), ("d", 20), ("n", 3)])] {
+        let start = ["main: fn a(): Int { 1 }\nfn b(): Int { 2 }\nfn c(): Int { 3 }", "x of main", "y of main"];
+        let mut cb = all(&[&start[..], &lines, &["y + x"]].concat()).await;
+        for branch in ["x", "y"] {
+            let mut has = vec![];
+            for name in all_names(&mut cb, branch).await {
+                has.push((name.clone(), calls(&mut cb, branch, &name).await.1));
+            }
+            assert_eq!((held(&mut cb, branch).await, has), (vec![], is.map(|(name, n)| (name.to_string(), n)).to_vec()), "{branch}");
+        }
+    }
+}
+
 /// What two people did to a function is still a conflict where its new name is one as well, also after
 /// that is settled.
 #[tokio::test]
