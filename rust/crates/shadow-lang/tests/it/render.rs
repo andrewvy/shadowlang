@@ -187,6 +187,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0100 likened the syntax to that of other languages; it shows the same code without that.
+        if e[0] == "S0100" {
+            let want = e[1].as_str().unwrap_or_default().replace("Shadowlang syntax is close to TypeScript and Rust:", "Definitions look like this:");
+            if got.as_deref() != Some(want.as_str()) {
+                bad.push(format!("explain {}: want {want:?} got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0909 said that libraries can't hold tables; they can, under their own name.
         if e[0] == "S0909" {
             let got = got.unwrap_or_default();

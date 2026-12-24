@@ -216,7 +216,7 @@ router       #69848d3167  fn() -> Router
 std          #1b4a5a53ee  library shadowlang/std 0.7.0
 ```
 
-The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. If you know git, a version is like a tree object, except that the unit is a definition, not a line of text.
+The table of all your names and their hashes is a *version* of your app, and it has a hash of its own. `proud-raven e2654d` is a name made from that hash and its first digits, so the same code has the same name on every computer, in the history, on your servers and on a Hub. What you saved is a *change* (a *patch*), which works like a commit: it moved the branch `main` to this version. The unit is always a definition, never a line of text.
 
 Your `app.shd` is now just a copy to work with. You could delete it. To see the code again, ask the codebase:
 
@@ -567,7 +567,7 @@ Because the codebase knows exactly what each doc describes, a lot comes for free
 
 ## 6. Effects: talking to the outside world
 
-So far every function has been *pure*: same input, same output, no side effects. Anything that touches the outside world is an **effect**, and it must appear in the function's signature after a `/`. If you have used Java's checked exceptions, or `async` in JavaScript, the idea is similar: the type says what the function may do, and callers inherit it. This is [`05-effects.shd`](../examples/tutorial/05-effects.shd), the start of a notes app:
+So far every function has been *pure*: same input, same output, no side effects. Anything that touches the outside world is an **effect**, and it must appear in the function's signature after a `/`. The type says what the function may do, and callers inherit it. This is [`05-effects.shd`](../examples/tutorial/05-effects.shd), the start of a notes app:
 
 ```shadow
 fn notes.add(id: Text, body: Text): Text / {Db, Log} {
@@ -954,7 +954,7 @@ When a patch fails, *nothing* in it is applied, and every failing definition is 
 
 ### Warnings, and `shadow fix`
 
-Some code checks but is probably not what you meant. Shadowlang flags it with a *lint*, the way Clippy does for Rust. Save this as `tidy.shd`:
+Some code checks but is probably not what you meant. Shadowlang flags it with a *lint*. Save this as `tidy.shd`:
 
 ```shadow
 fn countOf(n: Int, unit: Text): Text {
@@ -1298,7 +1298,7 @@ test createdNotesAre201ThenConflict {
 
 ### Reading JSON bodies: extractors and HttpError
 
-An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs, as in axum.
+An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs.
 
 This lesson is [`14-json-api.shd`](../examples/tutorial/14-json-api.shd). Its routes are in a router, so there are none to set:
 
@@ -1380,7 +1380,7 @@ The extractors are run left to right, and the first one that fails is the answer
 - A field with a default may be left out: `type Search = { q: Text, #[default(1)] page: Int }` has `page: 1` for `?q=milk`. That holds for JSON, a query and a form. A `null` is still what it always is. A query or a form can also send a field empty: a number is its default then, and a text is `""`. A `Bool` that they leave out is `false` whatever its default says, because browsers don't send a box that isn't checked. The default is plain data, and it also says what the field is in rows that were stored before it ([Changing the row type](#changing-the-row-type)).
 - A field a request may leave out unchanged, as in the body of a `PATCH`, is a `Patch<Text>`: `Keep` when the field is missing, `Set("new")` when it has a value, and a `400` when it is `null`. A field that may be set to `null` is a `Patch<Option<Text>>`, and `null` is `Set(None)`. `std.Patch.or(body.value.title, note.title)` is the new value, or the old one for `Keep`.
 - std's types say it for themselves: a `std.Date` is `"2026-11-30"`, a `std.Instant` `"2026-12-20T09:00:00.000Z"`, a `std.Duration` its milliseconds, a `std.Dec` its exact digits as text (`"9.99"`), a `std.Set` a list, and a `std.Map` an object when its keys are written as text or as whole numbers (`{"oslo": 3}`), otherwise a list of `{"first": key, "second": value}`.
-- Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. `?` works as in Rust: on an `Err` it returns that error from the function at once, and otherwise it unwraps the `Ok` value.
+- Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. On an `Err`, `?` returns that error from the function at once, and otherwise it unwraps the `Ok` value.
 - `HttpError` is a record, `{ status: Int, code: Text, message: Text }`. Make one with `HttpError.new(status, message)` (the code is the status's word, as for `Response.error`), `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, or as a record literal for a code of your own. `Response.fromError(e)` turns one into a `Response` by hand. Its status must be 400 to 599.
 - To stop a handler in one line, `let note = std.Option.okOr(Table.get(notes, id), HttpError.notFound("no such note"))?;` takes what must exist, and `std.Result.ensure(note.owner == caller.id, HttpError.forbidden("not yours"))?;` checks what must hold.
 
@@ -1401,7 +1401,7 @@ fn auth.token(form: FormBody<TokenForm>): Result<Text, OAuthError> { ... }   // 
 
 ### One router for the whole app: guards, layers and a fallback
 
-Once an app has more than a few routes, two things repeat: the `--route` lines, and the first lines of every handler (who is calling, logging). A **router** is the routes as a value, built by one function. A **guard** runs before the handlers under it and hands them a value, and a **layer** wraps them, like middleware in Express or axum.
+Once an app has more than a few routes, two things repeat: the `--route` lines, and the first lines of every handler (who is calling, logging). A **router** is the routes as a value, built by one function. A **guard** runs before the handlers under it and hands them a value, and a **layer** wraps them, to do something before and after each one.
 
 [`15-routers.shd`](../examples/tutorial/15-routers.shd) is a notes API with both:
 
@@ -2004,7 +2004,7 @@ fn book.entry(e: GuestEntry): Html {
 - Attributes are quoted text (`class="muted"`) or a `{value}` (`href={url}`). An attribute's value may be `Text`, `Int`, `Bool` or an `Option` of them. `false` and `None` leave the attribute out, so `checked={done}` does what you mean. An attribute on its own, like `required`, is `true`.
 - Every element closes with its own name, or with `/>` when it has no children. `<br>`, `<input>`, `<img>` and the other void elements need neither.
 - `<>...</>` groups elements without a wrapper. `&amp;`, `&lt;`, `&middot;` and friends work in text.
-- Like JSX, line breaks and the indentation around them are dropped, and text on one line is kept as written.
+- Line breaks and the indentation around them are dropped, and text on one line is kept as written.
 - Components are plain functions that return `Html`, called inside braces: `{layout("Home", body)}`. Element names are always lower case, so `<Layout>` is an error that says so.
 
 `Html.page(title, body)` wraps a body in a whole page, with the doctype, the character set, the viewport, the title, a small stylesheet so the page looks decent before you style it (classes `row`, `card`, `muted`, `badge`), and the live script (below). `Html.render(html)` gives the HTML as text, for tests.
@@ -2118,7 +2118,7 @@ fn pipe.socket(name: Text): Response {
 
 ### Live views: pages that keep state
 
-For a page that reacts to every click and keystroke, write a live view. It is The Elm Architecture, run by the server: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. If you know React with `useReducer`, it is the same shape, except that the state and the reducer live on the server and you write no JavaScript. Phoenix LiveView works the same way. [`12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
+For a page that reacts to every click and keystroke, write a live view. It runs on the server and has four parts: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. The browser only shows what changed, and you write no JavaScript. [`12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
 
 ```sh
 mkdir ../shop && cd ../shop
@@ -3055,7 +3055,7 @@ fn logged(): Mailer<{Log}> { Mailer { from: "us", deliver: fn(to: Text, text: Te
 
 ### Traits
 
-A **trait** names something a type can do, like an interface, a Rust trait or a Haskell type class. `Eq`, `Order`, `Hash` and `Show` are built in, and work on your own records and variants without any code, as long as they contain no functions. Write an **impl** to give a type your own version, or to give it a trait of your own:
+A **trait** names something a type can do, like an interface. `Eq`, `Order`, `Hash` and `Show` are built in, and work on your own records and variants without any code, as long as they contain no functions. Write an **impl** to give a type your own version, or to give it a trait of your own:
 
 ```shadow
 trait Describe<a> {
@@ -3583,7 +3583,7 @@ Times work the same way: `std.Time.fromMs(Clock.now())` is the instant now (std 
 
 A library's variants can be used by their bare names (`HalfEven`, `Monday`). If your own code has a constructor with the same name, yours wins, so a new std never breaks it; write the library's in full (`std.Dec.Rounding.Down`) to pick that one.
 
-Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, most of `std.List` and `std.Text`, and finding, adding and removing in `std.Map` and `std.Set`), also run as native Rust code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
+Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, most of `std.List` and `std.Text`, and finding, adding and removing in `std.Map` and `std.Set`), also run as native code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
 
 Library names are read-only. Defining `std.List.take` yourself is refused:
 

@@ -1,4 +1,4 @@
-// Live views: The Elm Architecture, run by the server. A shopping list that
+// Live views: a page whose state the server keeps. A shopping list that
 // updates as you type, with no JavaScript of your own. Stands on its own.
 
 type Item = { id: Int, text: Text, done: Bool }
