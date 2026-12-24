@@ -3025,6 +3025,8 @@ fn ageGap(a: Text, b: Text): Result<Int, Text> {
 }
 ```
 
+A line that only calls such a function, like `Http.send(Mail, req);`, throws the `Result` away, and with it the news that something failed. It gets a warning (`unused_result`). Where it really doesn't matter, say so: `let _ = Http.send(Mail, req);`.
+
 Renaming a type parameter changes no hash. A function that serves a route can't be generic: a route must say exactly what it takes and returns. (Behind a guard, a handler may leave its effects to the guard's value: see section 10.)
 
 ### Effect variables

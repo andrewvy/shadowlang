@@ -1027,6 +1027,14 @@
    }
   ],
   [
+   "unused_result",
+   {
+    "group": "suspicious",
+    "summary": "a statement throws a `Result` away, and its error with it",
+    "text": "A statement `e;` runs `e` and throws its value away. If that is a `Result`, nobody learns that something failed:\n\n    fn tell(req: Request): Unit / {Net<Mail>} {\n      Http.send(Mail, req);          // an `Err` is lost here\n    }\n\nIn a function that gives a `Result` with the same error, `Http.send(Mail, req)?;` passes the error on. Elsewhere look at it with `match`. If it doesn't matter whether this fails, say so with `let _ = Http.send(Mail, req);`.\n\nTests are not looked at: what they set up shows in what they check."
+   }
+  ],
+  [
    "unreachable_pattern",
    {
     "group": "suspicious",

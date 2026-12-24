@@ -244,6 +244,7 @@ impl Codebase {
                         performed: checked.as_ref().map(|r| &r.performed[..]),
                         never: checked.as_ref().map_or(&[], |r| &r.never),
                         misnamed: checked.as_ref().map_or(&[], |r| &r.misnamed),
+                        thrown_away: checked.as_ref().map_or(&[], |r| &r.thrown_away),
                         names: &env,
                         queries: base.queries(),
                     };

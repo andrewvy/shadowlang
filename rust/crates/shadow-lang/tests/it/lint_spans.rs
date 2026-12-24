@@ -125,6 +125,7 @@ fn rust_lint(src: &str) -> (Vec<Value>, Vec<Value>) {
         performed: Some(&none),
         never: &[],
         misnamed: &[],
+        thrown_away: &[],
         names: &shadow_lang::print::NoNames,
         queries: None,
     };
